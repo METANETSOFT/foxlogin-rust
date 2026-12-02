@@ -1,4 +1,5 @@
-//! The management API client: applications and users, authenticated with a tenant API key.
+//! The management API client: applications and users, authenticated with a secret key
+//! (`sk_live_...`, one application) or an organization API key (`fk_live_...`, all applications).
 //! Use it only on the server.
 
 use crate::error::Error;
@@ -59,10 +60,14 @@ impl AdminClientBuilder {
         self
     }
 
-    /// Builds the client. Fails if the API key does not start with `"fk_"`.
+    /// Builds the client. Fails with `invalid_api_key` if the key starts with neither `"sk_"`
+    /// nor `"fk_"`.
     pub fn build(self) -> Result<AdminClient, Error> {
-        if !self.api_key.starts_with("fk_") {
-            return Err(Error::local("invalid_api_key", "use a tenant API key (fk_live_...)"));
+        if !(self.api_key.starts_with("sk_") || self.api_key.starts_with("fk_")) {
+            return Err(Error::local(
+                "invalid_api_key",
+                "Use a secret key (sk_live_…) or an organization API key (fk_live_…).",
+            ));
         }
         let base = self.base_url.unwrap_or_else(|| ADMIN_BASE_URL.to_string());
         let base = base.trim_end_matches('/').to_string();
@@ -70,8 +75,10 @@ impl AdminClientBuilder {
     }
 }
 
-/// The management API client: applications and users, authenticated with a tenant API key
-/// (`fk_live_...`). Keep this on the server; never ship the API key to a client.
+/// The management API client: applications and users. Pass a secret key (`sk_live_...`) for one
+/// application, or an organization API key (`fk_live_...`) for all applications. Creating
+/// applications needs an organization key. Keep the key on the server; never ship it to a
+/// client.
 pub struct AdminClient {
     base: String,
     key: String,
@@ -79,7 +86,8 @@ pub struct AdminClient {
 }
 
 impl AdminClient {
-    /// Starts building an admin client.
+    /// Starts building an admin client with a secret key (`sk_live_...`) or an organization API
+    /// key (`fk_live_...`).
     pub fn builder(api_key: impl Into<String>) -> AdminClientBuilder {
         AdminClientBuilder::new(api_key)
     }
@@ -111,7 +119,8 @@ impl AdminClient {
         .await
     }
 
-    /// Lists every application on the tenant.
+    /// Lists the applications the key reaches: all of them with an organization API key, only its
+    /// own application with a secret key.
     pub async fn list_applications(&self) -> Result<Vec<Application>, Error> {
         #[derive(Deserialize)]
         struct Listing {

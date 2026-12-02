@@ -6,7 +6,7 @@ use axum::body::Bytes;
 use axum::extract::Path;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::Router;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::SigningKey;
@@ -454,11 +454,32 @@ async fn admin_sends_api_key_and_maps_409() {
     assert_eq!(err.details_str("user_id"), Some("usr_eu_9"));
 }
 
+#[tokio::test]
+async fn admin_accepts_secret_key_and_sends_it_as_bearer() {
+    let router = Router::new().route(
+        "/v1/applications/{app_id}/users/{user_id}",
+        get(|headers: HeaderMap| async move {
+            assert_eq!(headers.get("authorization").unwrap(), "Bearer sk_live_eu_x");
+            json_response(StatusCode::OK, test_user())
+        }),
+    );
+    let base_url = spawn(router).await;
+
+    let admin = foxlogin::AdminClient::builder("sk_live_eu_x").base_url(base_url).build().unwrap();
+    let user = admin.get_user("app_1", "usr_eu_1").await.unwrap();
+    assert_eq!(user.id, "usr_eu_1");
+}
+
 #[test]
-fn new_admin_client_rejects_non_tenant_key() {
-    match foxlogin::AdminClient::new("pk_live_eu_x") {
-        Ok(_) => panic!("expected an error for a non fk_ API key"),
-        Err(err) => assert_eq!(err.code, "invalid_api_key"),
+fn new_admin_client_rejects_keys_that_are_not_secret_or_organization_keys() {
+    for key in ["pk_live_eu_x", "not_a_key", ""] {
+        match foxlogin::AdminClient::new(key) {
+            Ok(_) => panic!("expected an error for {key:?}"),
+            Err(err) => {
+                assert_eq!(err.code, "invalid_api_key");
+                assert_eq!(err.message, "Use a secret key (sk_live_…) or an organization API key (fk_live_…).");
+            }
+        }
     }
 }
 

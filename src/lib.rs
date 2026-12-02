@@ -5,7 +5,8 @@
 //! - **Server** (feature `server`, default on): verifies access tokens issued by Fox Login. See
 //!   [`verify_token`].
 //! - **Admin** (feature `admin`, default on): the management API (applications, users),
-//!   authenticated with a tenant API key. See [`AdminClient`].
+//!   authenticated with a secret key (`sk_live_...`) or an organization API key (`fk_live_...`).
+//!   See [`AdminClient`].
 
 mod error;
 mod transport;

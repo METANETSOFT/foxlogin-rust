@@ -116,12 +116,15 @@ async fn require_foxlogin_auth(mut req: Request, next: Next) -> Result<Response,
 
 ### Admin (management API)
 
-Use a **tenant** API key (`fk_live_...`) on your server only — never ship it to a client.
+Pass a secret key (`sk_live_...`) for one application, or an organization API key
+(`fk_live_...`) for all applications. Keep both on your server only. Never ship them to a
+client.
 
 ```rust
 use foxlogin::{AdminClient, CreateUserInput};
 
-let admin = AdminClient::new(std::env::var("FOXLOGIN_API_KEY").unwrap())?;
+// A secret key belongs to one application. Copy it from the application's API keys tab.
+let admin = AdminClient::new(std::env::var("FOXLOGIN_SECRET_KEY").unwrap())?;
 
 match admin.create_user("app_123", CreateUserInput {
     email: "new@user.com".into(), country: "TR".into(), ..Default::default()
@@ -130,6 +133,25 @@ match admin.create_user("app_123", CreateUserInput {
     Err(e) if e.code == "email_exists" => println!("already exists as {:?}", e.details_str("user_id")),
     Err(e) => return Err(e),
 }
+```
+
+A secret key works only inside its own application, within the role you gave it (Full access,
+Read and write users, Read only). For work across applications, such as creating a new
+application, use an organization API key (page "API keys" in the dashboard):
+
+```rust
+use foxlogin::{AdminClient, CreateApplicationInput};
+
+let org = AdminClient::new(std::env::var("FOXLOGIN_API_KEY").unwrap())?;
+let app = org
+    .create_application(CreateApplicationInput {
+        name: "Anka Market".into(),
+        region: "TR".into(),
+        sector: None,
+        user_countries: vec![],
+        country_restriction: None,
+    })
+    .await?;
 ```
 
 ## Errors
