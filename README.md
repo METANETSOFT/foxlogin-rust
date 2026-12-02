@@ -1,0 +1,131 @@
+# foxlogin
+
+Rust SDK for [Fox Login](https://foxlogin.app): end-user sign-up/sign-in sessions, server-side
+token verification, and a management (admin) API client.
+
+## Install
+
+```sh
+cargo add foxlogin
+```
+
+or in `Cargo.toml`:
+
+```toml
+[dependencies]
+foxlogin = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+```
+
+All three parts (`client`, `server`, `admin`) are enabled by default; disable the ones you
+don't need with `default-features = false, features = [...]`.
+
+## Client quick start
+
+Use the client part wherever your users sign in, with your **publishable** key
+(`pk_live_...`). The region is parsed from the key; you never pass a region yourself.
+
+```rust
+use foxlogin::Client;
+
+#[tokio::main]
+async fn main() -> Result<(), foxlogin::Error> {
+    let client = Client::new("pk_live_eu_abc123")?;
+
+    client.sign_up(foxlogin::SignUpInput {
+        email: "a@b.com".into(), password: "s3cret!".into(), country: "DE".into(), name: None,
+    }).await?; // always resolves to "verification_sent" on success
+
+    let user = client.verify_sign_up("a@b.com", "123456").await?;
+    println!("signed in as {}", user.email);
+
+    // Later, anywhere in the app:
+    let token = client.get_token().await?; // refreshes automatically; None when signed out
+    Ok(())
+}
+```
+
+`Client::new` defaults to in-memory session storage. Implement `foxlogin::SessionStorage` to
+persist the session (Keychain, Android Keystore, an encrypted file, ...), and pass it with
+`Client::builder(key).storage(my_storage).build()`.
+
+## Server quick start
+
+Use the server part in your backend to verify tokens your frontend sends as
+`Authorization: Bearer <token>` — no call to Fox Login needed per request.
+
+```rust
+use foxlogin::{verify_token, VerifyOptions};
+
+let opts = VerifyOptions::default().application_id("app_123"); // optional
+match verify_token(&token, &opts).await {
+    Ok(claims) => println!("request from user {} region {}", claims.sub, claims.rgn),
+    Err(e) => {
+        // e.code is "invalid_token" or "wrong_application"; e.status is 401.
+    }
+}
+```
+
+### axum middleware
+
+```rust
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::Response;
+use foxlogin::{verify_token, SessionClaims, VerifyOptions};
+
+async fn require_foxlogin_auth(mut req: Request, next: Next) -> Result<Response, StatusCode> {
+    let token = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+
+    let opts = VerifyOptions::default().application_id(std::env::var("FOXLOGIN_APPLICATION_ID").unwrap_or_default());
+    let claims: SessionClaims = verify_token(token, &opts).await.map_err(|_| StatusCode::UNAUTHORIZED)?;
+
+    req.extensions_mut().insert(claims);
+    Ok(next.run(req).await)
+}
+```
+
+### Admin (management API)
+
+Use a **tenant** API key (`fk_live_...`) on your server only — never ship it to a client.
+
+```rust
+use foxlogin::{AdminClient, CreateUserInput};
+
+let admin = AdminClient::new(std::env::var("FOXLOGIN_API_KEY").unwrap())?;
+
+match admin.create_user("app_123", CreateUserInput {
+    email: "new@user.com".into(), country: "TR".into(), ..Default::default()
+}).await {
+    Ok(user) => println!("created {}", user.id),
+    Err(e) if e.code == "email_exists" => println!("already exists as {:?}", e.details_str("user_id")),
+    Err(e) => return Err(e),
+}
+```
+
+## Errors
+
+Every failing call returns a `foxlogin::Error` (implements `std::error::Error`) carrying
+`status`, `code`, `message`, `retryable`, `retry_after` (seconds, from `Retry-After`), `region`
+and `details`.
+
+## Testing
+
+```sh
+source $HOME/.cargo/env
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Tests run every HTTP call against a local `axum` server bound to `127.0.0.1:0`, and verify
+tokens signed with a locally generated Ed25519 key pair — nothing talks to the live service.
+
+## License
+
+MIT, see [LICENSE](./LICENSE).
