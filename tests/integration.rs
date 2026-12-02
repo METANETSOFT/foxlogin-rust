@@ -118,7 +118,8 @@ async fn sign_in_stores_session_and_sends_publishable_key() {
         tokio::spawn(async move { changes_clone.lock().await.push(s.signed_in) });
     }).await;
 
-    let user = client.sign_in("a@b.com", "pw").await.unwrap();
+    let result = client.sign_in("a@b.com", "pw").await.unwrap();
+    let foxlogin::SignInResult::SignedIn { user } = result else { panic!("expected SignedIn") };
     assert_eq!(user.id, "usr_eu_1");
 
     let calls = recorder.calls("/v1/client/sign_in").await;
@@ -333,6 +334,84 @@ async fn verify_token_rejects_unknown_kid() {
     let err = foxlogin::verify_token(&token, &VerifyOptions::default().keys(keys)).await.unwrap_err();
     assert_eq!(err.code, "invalid_token");
     assert_eq!(err.status, 401);
+}
+
+// ---------------------------------------------------------------------------------------------
+// passwordless sign-in and password reset hit the right paths and store the session
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn passwordless_and_reset_calls_hit_the_right_paths_and_store_the_session() {
+    let router = Router::new()
+        .route(
+            "/v1/client/sign_in/email_code",
+            post(|| async { json_response(StatusCode::ACCEPTED, json!({ "status": "code_sent" })) }),
+        )
+        .route(
+            "/v1/client/sign_in/email_code/verify",
+            post(|| async { json_response(StatusCode::OK, session_body("at7", "rt7", 600)) }),
+        )
+        .route(
+            "/v1/client/password_reset",
+            post(|| async { json_response(StatusCode::ACCEPTED, json!({ "status": "code_sent" })) }),
+        )
+        .route(
+            "/v1/client/password_reset/confirm",
+            post(|| async { json_response(StatusCode::OK, session_body("at8", "rt8", 600)) }),
+        );
+    let base_url = spawn(router).await;
+
+    let client = Client::builder("pk_live_tr_x").base_url(base_url.clone()).build().unwrap();
+
+    let sent = client.send_sign_in_code("a@b.com").await.unwrap();
+    assert_eq!(sent.status, "code_sent");
+
+    let result = client.sign_in_with_code("a@b.com", "123456").await.unwrap();
+    assert!(matches!(result, foxlogin::SignInResult::SignedIn { .. }));
+    assert_eq!(client.get_token().await.unwrap(), Some("at7".to_string()));
+
+    let sent = client.start_password_reset("a@b.com").await.unwrap();
+    assert_eq!(sent.status, "code_sent");
+
+    let result = client.confirm_password_reset("a@b.com", "654321", "new-password").await.unwrap();
+    assert!(matches!(result, foxlogin::SignInResult::SignedIn { .. }));
+    assert_eq!(client.get_token().await.unwrap(), Some("at8".to_string()));
+}
+
+// ---------------------------------------------------------------------------------------------
+// mfa_required is returned, nothing is stored, and verify_mfa finishes the sign-in
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn mfa_required_is_returned_and_verify_mfa_finishes_the_sign_in() {
+    let router = Router::new()
+        .route(
+            "/v1/client/sign_in",
+            post(|| async { json_response(StatusCode::OK, json!({ "status": "mfa_required", "mfa_token": "mfa_abc" })) }),
+        )
+        .route(
+            "/v1/client/sign_in/mfa",
+            post(|body: Bytes| async move {
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                if parsed["mfa_token"] == "mfa_abc" && parsed["code"] == "123456" {
+                    json_response(StatusCode::OK, session_body("at9", "rt9", 600))
+                } else {
+                    json_response(StatusCode::UNAUTHORIZED, json!({ "error": { "code": "invalid_mfa_code", "message": "no" } }))
+                }
+            }),
+        );
+    let base_url = spawn(router).await;
+
+    let client = Client::builder("pk_live_eu_x").base_url(base_url).build().unwrap();
+
+    let result = client.sign_in("a@b.com", "pw").await.unwrap();
+    let foxlogin::SignInResult::MfaRequired { mfa_token } = result else { panic!("expected MfaRequired") };
+    assert_eq!(mfa_token, "mfa_abc");
+    assert!(!client.state().await.signed_in);
+
+    let user = client.verify_mfa(&mfa_token, "123456").await.unwrap();
+    assert_eq!(user.id, "usr_eu_1");
+    assert_eq!(client.get_token().await.unwrap(), Some("at9".to_string()));
 }
 
 // ---------------------------------------------------------------------------------------------

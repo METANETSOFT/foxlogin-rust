@@ -3,7 +3,7 @@
 
 use crate::error::Error;
 use crate::transport::{post_json, post_json_no_content};
-use crate::types::{Session, TokenPair, User};
+use crate::types::{CodeSentResult, Session, SignInResponse, SignInResult, TokenPair, User};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -163,9 +163,14 @@ impl<S: SessionStorage> ClientBuilder<S> {
 /// client.sign_up(foxlogin::SignUpInput {
 ///     email: "a@b.com".into(), password: "s3cret!".into(), country: "DE".into(), name: None,
 /// }).await?;
-/// let user = client.verify_sign_up("a@b.com", "123456").await?;
+/// match client.verify_sign_up("a@b.com", "123456").await? {
+///     foxlogin::SignInResult::SignedIn { user } => println!("signed in as {}", user.email),
+///     foxlogin::SignInResult::MfaRequired { mfa_token } => {
+///         // ask the user for a TOTP code, then:
+///         client.verify_mfa(&mfa_token, "123456").await?;
+///     }
+/// }
 /// let token = client.get_token().await?; // send to your backend as Bearer
-/// # let _ = user;
 /// # Ok(())
 /// # }
 /// ```
@@ -311,31 +316,87 @@ impl<S: SessionStorage> Client<S> {
         .await
     }
 
-    /// Confirms the verification code sent by [`Client::sign_up`]. On success, stores the new
-    /// session and returns the signed-in user.
-    pub async fn verify_sign_up(&self, email: &str, code: &str) -> Result<User, Error> {
+    /// Posts to a sign-in-shaped endpoint and either stores the resulting session or, when the
+    /// account has two-factor authentication on, returns the MFA token without storing
+    /// anything.
+    async fn complete_sign_in(&self, path: &str, body: serde_json::Value) -> Result<SignInResult, Error> {
+        let response: SignInResponse =
+            post_json(&self.http, &format!("{}{}", self.base_url, path), &self.post_headers(), &body).await?;
+        match response {
+            SignInResponse::MfaRequired { mfa_token, .. } => Ok(SignInResult::MfaRequired { mfa_token }),
+            SignInResponse::Session(session) => {
+                self.save(session.user.clone(), session.token).await?;
+                Ok(SignInResult::SignedIn { user: session.user })
+            }
+        }
+    }
+
+    /// Confirms the verification code sent by [`Client::sign_up`]. Resolves to
+    /// [`SignInResult::SignedIn`] (the session is stored) or, when the account has two-factor
+    /// authentication on, [`SignInResult::MfaRequired`] — finish with [`Client::verify_mfa`].
+    pub async fn verify_sign_up(&self, email: &str, code: &str) -> Result<SignInResult, Error> {
+        self.complete_sign_in("/v1/client/sign_up/verify", json!({ "email": email, "code": code })).await
+    }
+
+    /// Authenticates a user. Resolves to [`SignInResult::SignedIn`] (the session is stored) or,
+    /// when the account has two-factor authentication on, [`SignInResult::MfaRequired`] —
+    /// finish with [`Client::verify_mfa`].
+    pub async fn sign_in(&self, email: &str, password: &str) -> Result<SignInResult, Error> {
+        self.complete_sign_in("/v1/client/sign_in", json!({ "email": email, "password": password })).await
+    }
+
+    /// Finishes a sign-in that returned [`SignInResult::MfaRequired`]: a 6-digit TOTP code or a
+    /// recovery code. Stores the new session and returns the signed-in user.
+    pub async fn verify_mfa(&self, mfa_token: &str, code: &str) -> Result<User, Error> {
         let session: Session = post_json(
             &self.http,
-            &format!("{}/v1/client/sign_up/verify", self.base_url),
+            &format!("{}/v1/client/sign_in/mfa", self.base_url),
             &self.post_headers(),
-            &json!({ "email": email, "code": code }),
+            &json!({ "mfa_token": mfa_token, "code": code }),
         )
         .await?;
         self.save(session.user.clone(), session.token).await?;
         Ok(session.user)
     }
 
-    /// Authenticates a user, stores the session and returns the signed-in user.
-    pub async fn sign_in(&self, email: &str, password: &str) -> Result<User, Error> {
-        let session: Session = post_json(
+    /// Emails a one-time sign-in code. Always resolves to `{status: "code_sent"}`.
+    pub async fn send_sign_in_code(&self, email: &str) -> Result<CodeSentResult, Error> {
+        post_json(
             &self.http,
-            &format!("{}/v1/client/sign_in", self.base_url),
+            &format!("{}/v1/client/sign_in/email_code", self.base_url),
             &self.post_headers(),
-            &json!({ "email": email, "password": password }),
+            &json!({ "email": email }),
         )
-        .await?;
-        self.save(session.user.clone(), session.token).await?;
-        Ok(session.user)
+        .await
+    }
+
+    /// Signs in with the code emailed by [`Client::send_sign_in_code`] (passwordless).
+    /// Resolves to [`SignInResult::SignedIn`] or [`SignInResult::MfaRequired`], like
+    /// [`Client::sign_in`].
+    pub async fn sign_in_with_code(&self, email: &str, code: &str) -> Result<SignInResult, Error> {
+        self.complete_sign_in("/v1/client/sign_in/email_code/verify", json!({ "email": email, "code": code })).await
+    }
+
+    /// Emails a password reset code. Always resolves to `{status: "code_sent"}`.
+    pub async fn start_password_reset(&self, email: &str) -> Result<CodeSentResult, Error> {
+        post_json(
+            &self.http,
+            &format!("{}/v1/client/password_reset", self.base_url),
+            &self.post_headers(),
+            &json!({ "email": email }),
+        )
+        .await
+    }
+
+    /// Sets a new password with the code emailed by [`Client::start_password_reset`], ends all
+    /// other sessions and signs in. Resolves to [`SignInResult::SignedIn`] or
+    /// [`SignInResult::MfaRequired`], like [`Client::sign_in`].
+    pub async fn confirm_password_reset(&self, email: &str, code: &str, password: &str) -> Result<SignInResult, Error> {
+        self.complete_sign_in(
+            "/v1/client/password_reset/confirm",
+            json!({ "email": email, "code": code, "password": password }),
+        )
+        .await
     }
 
     /// Returns a valid access token, refreshing first when the stored one expires within 60

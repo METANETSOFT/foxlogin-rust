@@ -36,13 +36,36 @@ async fn main() -> Result<(), foxlogin::Error> {
         email: "a@b.com".into(), password: "s3cret!".into(), country: "DE".into(), name: None,
     }).await?; // always resolves to "verification_sent" on success
 
-    let user = client.verify_sign_up("a@b.com", "123456").await?;
-    println!("signed in as {}", user.email);
+    match client.verify_sign_up("a@b.com", "123456").await? {
+        foxlogin::SignInResult::SignedIn { user } => println!("signed in as {}", user.email),
+        foxlogin::SignInResult::MfaRequired { mfa_token } => {
+            // ask the user for their authenticator app's 6-digit code, then:
+            let user = client.verify_mfa(&mfa_token, "123456").await?;
+            println!("signed in as {} after MFA", user.email);
+        }
+    }
 
     // Later, anywhere in the app:
     let token = client.get_token().await?; // refreshes automatically; None when signed out
     Ok(())
 }
+```
+
+`sign_in`, `verify_sign_up`, `sign_in_with_code` and `confirm_password_reset` all resolve to a
+`SignInResult`: `SignedIn { user }` (the session is stored) or `MfaRequired { mfa_token }`
+(nothing is stored — ask the user for their code and call `verify_mfa`).
+
+### Passwordless sign-in and password reset
+
+```rust
+client.send_sign_in_code("a@b.com").await?; // always "code_sent"
+match client.sign_in_with_code("a@b.com", "123456").await? {
+    foxlogin::SignInResult::SignedIn { user } => { /* ... */ }
+    foxlogin::SignInResult::MfaRequired { mfa_token } => { /* ... */ }
+}
+
+client.start_password_reset("a@b.com").await?; // always "code_sent"
+client.confirm_password_reset("a@b.com", "654321", "new-password").await?; // ends other sessions
 ```
 
 `Client::new` defaults to in-memory session storage. Implement `foxlogin::SessionStorage` to

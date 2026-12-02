@@ -19,7 +19,7 @@ mod server;
 mod admin;
 
 pub use error::Error;
-pub use types::{Session, TokenPair, User};
+pub use types::{CodeSentResult, Session, SignInResult, TokenPair, User};
 
 #[cfg(feature = "client")]
 pub use client::{

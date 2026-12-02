@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.3.0] - 2026-12-02
+
+### Added
+
+- `Client::send_sign_in_code` / `Client::sign_in_with_code` (passwordless sign-in with an
+  emailed code) and `Client::start_password_reset` / `Client::confirm_password_reset`.
+- Two-factor authentication: `Client::verify_mfa(mfa_token, code)` finishes a sign-in that
+  returned `SignInResult::MfaRequired`.
+
+### Changed (breaking)
+
+- `Client::sign_in`, `Client::verify_sign_up`, `Client::sign_in_with_code` and
+  `Client::confirm_password_reset` now return `Result<SignInResult, Error>` instead of
+  `Result<User, Error>`. `SignInResult` is `SignedIn { user }` (session stored) or
+  `MfaRequired { mfa_token }` (nothing stored — call `Client::verify_mfa`).
+
 ## [0.1.0] - 2026-12-02
 
 ### Added
