@@ -20,7 +20,10 @@ mod server;
 mod admin;
 
 pub use error::Error;
-pub use types::{CodeSentResult, Session, SignInResult, TokenPair, User};
+pub use types::{
+    AppConfig, CodeSentResult, CountryRestriction, CustomField, FieldRule, ProviderState, Providers, Session, SignInMethods,
+    SignInResult, TokenPair, User, UserFields,
+};
 
 #[cfg(feature = "client")]
 pub use client::{
@@ -34,5 +37,5 @@ pub use server::{
 
 #[cfg(feature = "admin")]
 pub use admin::{
-    AdminClient, AdminClientBuilder, Application, CountryRestriction, CreateApplicationInput, CreateUserInput, ADMIN_BASE_URL,
+    AdminClient, AdminClientBuilder, Application, CreateApplicationInput, CreateUserInput, ADMIN_BASE_URL,
 };

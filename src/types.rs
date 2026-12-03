@@ -15,6 +15,9 @@ pub struct User {
     pub labels: BTreeMap<String, String>,
     pub created_at: String,
     pub last_sign_in_at: Option<String>,
+    /// Values of the application's user fields (username, phone, custom fields...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<BTreeMap<String, serde_json::Value>>,
 }
 
 /// The access/refresh token pair returned by sign-in, sign-up verification and refresh.
@@ -47,6 +50,7 @@ pub struct Session {
 /// [`Client::confirm_password_reset`]: crate::Client::confirm_password_reset
 /// [`Client::verify_mfa`]: crate::Client::verify_mfa
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum SignInResult {
     /// The user is signed in; the session has been stored.
     SignedIn { user: User },
@@ -96,4 +100,74 @@ impl<'de> Deserialize<'de> for MfaRequiredStatus {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CodeSentResult {
     pub status: String,
+}
+
+/// Limits which countries may sign up to an application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountryRestriction {
+    pub mode: String, // "all" or "only_listed"
+    #[serde(default)]
+    pub countries: Vec<String>,
+}
+
+/// Public configuration of an application (`GET /v1/client/app`): which sign-in methods are on,
+/// the providers, and the user fields the sign-up form should show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub id: String,
+    pub name: String,
+    pub region: String,
+    pub sign_in: SignInMethods,
+    pub providers: Providers,
+    pub user_fields: UserFields,
+    pub country_restriction: CountryRestriction,
+}
+
+/// Which sign-in methods are on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInMethods {
+    pub password: bool,
+    pub email_code: bool,
+}
+
+/// `{"google": {"enabled": true}}`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Providers {
+    pub google: ProviderState,
+}
+
+/// Whether a sign-in provider is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderState {
+    pub enabled: bool,
+}
+
+/// Built-in fields keyed by name, and the application's custom fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserFields {
+    #[serde(default)]
+    pub fields: BTreeMap<String, FieldRule>,
+    #[serde(default)]
+    pub custom: Vec<CustomField>,
+}
+
+/// `mode` is `"off"`, `"optional"` or `"required"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldRule {
+    pub mode: String,
+    pub editable: bool,
+}
+
+/// An application-defined field. `type` is `"text"`, `"number"`, `"date"`, `"boolean"`,
+/// `"select"` or `"url"`; `options` is set for `"select"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomField {
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub field_type: String,
+    pub mode: String,
+    pub editable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
 }

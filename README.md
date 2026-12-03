@@ -13,7 +13,7 @@ or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-foxlogin = "0.1"
+foxlogin = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -33,7 +33,7 @@ async fn main() -> Result<(), foxlogin::Error> {
     let client = Client::new("pk_live_eu_abc123")?;
 
     client.sign_up(foxlogin::SignUpInput {
-        email: "a@b.com".into(), password: "s3cret!".into(), country: "DE".into(), name: None,
+        email: "a@b.com".into(), password: "s3cret!".into(), country: "DE".into(), name: None, profile: None,
     }).await?; // always resolves to "verification_sent" on success
 
     match client.verify_sign_up("a@b.com", "123456").await? {
@@ -71,6 +71,42 @@ client.confirm_password_reset("a@b.com", "654321", "new-password").await?; // en
 `Client::new` defaults to in-memory session storage. Implement `foxlogin::SessionStorage` to
 persist the session (Keychain, Android Keystore, an encrypted file, ...), and pass it with
 `Client::builder(key).storage(my_storage).build()`.
+
+### Sign in with Google
+
+```rust
+// Sign-in page: redirect the browser (the redirect URI must be listed under Redirect URLs).
+let state = random_state(); // keep it in the user's session
+let url = client.google_sign_in_url("https://your.app/auth/callback", Some(&state), None);
+
+// https://your.app/auth/callback — compare the "state" query parameter first, then:
+if let Some(code) = query.get("fox_code") {
+    let result = client.exchange_google_code(code).await?; // SignedIn or MfaRequired
+} else if query.get("fox_status").map(String::as_str) == Some("country_required") {
+    let result = client.complete_google_sign_up(&query["fox_ticket"], "TR").await?; // ask the user
+} else if let Some(error) = query.get("fox_error") {
+    // e.g. "access_denied"
+}
+```
+
+Whether Google shows Fox Login's app or your own Google app is set in the dashboard; the code is
+the same in both cases.
+
+### Sign-up fields
+
+```rust
+let app = client.get_app_config().await?; // sign-in methods, providers and user fields
+// app.user_fields.fields["username"].mode == "required" -> show a required username input
+client.sign_up(foxlogin::SignUpInput {
+    email: "a@b.com".into(), password: "s3cret!".into(), country: "TR".into(),
+    profile: Some([("username".to_string(), serde_json::json!("ayse"))].into_iter().collect()),
+    ..Default::default()
+}).await?;
+```
+
+A missing or invalid field fails with code `missing_field` / `invalid_field` (400) or
+`field_taken` (409); `err.details_str("field")` names the field. A sign-in method that is off
+answers `method_disabled` (403). `User::profile` holds the field values.
 
 ## Server quick start
 

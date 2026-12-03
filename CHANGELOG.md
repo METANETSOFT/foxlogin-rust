@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.4.0] - 2026-12-03
+
+### Added
+
+- Google sign-in: `Client::google_sign_in_url(redirect_uri, state, country)`,
+  `Client::exchange_google_code(code)` (the `fox_code` on the redirect URI; returns a
+  `SignInResult` like `sign_in`) and `Client::complete_google_sign_up(ticket, country)` for a
+  new user whose country is needed. Works the same with Fox Login's Google app and with an
+  application's own Google app.
+- `Client::get_app_config()` returns an `AppConfig` with the application's sign-in methods,
+  providers and user fields. New error codes `method_disabled`, `missing_field`,
+  `invalid_field` and `field_taken` arrive as `Error`; `details_str("field")` names the field.
+
+### Changed
+
+- **Breaking (struct literals):** `SignUpInput` has a new `profile` field (the values of the
+  application's user fields) and now derives `Default`; add `profile: None` or
+  `..Default::default()`. `User` has a new `profile` field.
+- `CountryRestriction` moved to the always-available types (still `foxlogin::CountryRestriction`).
+
 ## [0.3.1] - 2026-12-02
 
 ### Changed

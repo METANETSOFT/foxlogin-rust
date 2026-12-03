@@ -485,3 +485,149 @@ fn new_admin_client_rejects_keys_that_are_not_secret_or_organization_keys() {
 
 #[allow(dead_code)]
 fn unused_error_type_check(_: Error) {}
+
+// ---------------------------------------------------------------------------------------------
+// Google sign-in: start URL, code exchange, country step; app config
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn google_start_url_code_exchange_country_step_and_app_config() {
+    let recorder = Recorder::default();
+    let (rec1, rec2, rec3) = (recorder.clone(), recorder.clone(), recorder.clone());
+    let router = Router::new()
+        .route(
+            "/v1/client/oauth/token",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let rec = rec1.clone();
+                async move {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    let ok = parsed["code"] == "fx1";
+                    rec.push("/v1/client/oauth/token", headers, parsed).await;
+                    if ok {
+                        json_response(StatusCode::OK, session_body("at7", "rt7", 600))
+                    } else {
+                        json_response(StatusCode::BAD_REQUEST, json!({ "error": { "code": "invalid_code", "message": "no" } }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/client/oauth/complete",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let rec = rec2.clone();
+                async move {
+                    rec.push("/v1/client/oauth/complete", headers, serde_json::from_slice(&body).unwrap()).await;
+                    let mut out = session_body("at8", "rt8", 600);
+                    out["user"]["country"] = json!("TR");
+                    out["user"]["profile"] = json!({ "username": "ayse" });
+                    json_response(StatusCode::OK, out)
+                }
+            }),
+        )
+        .route(
+            "/v1/client/app",
+            get(move |headers: HeaderMap| {
+                let rec = rec3.clone();
+                async move {
+                    rec.push("/v1/client/app", headers, Value::Null).await;
+                    json_response(StatusCode::OK, json!({
+                        "id": "app_1", "name": "A", "region": "EU",
+                        "sign_in": { "password": true, "email_code": false },
+                        "providers": { "google": { "enabled": true } },
+                        "user_fields": {
+                            "fields": { "username": { "mode": "required", "editable": true } },
+                            "custom": [{ "key": "plan", "label": "Plan", "type": "select", "mode": "optional", "editable": true, "options": ["free", "pro"] }],
+                        },
+                        "country_restriction": { "mode": "all", "countries": [] },
+                    }))
+                }
+            }),
+        );
+    let base_url = spawn(router).await;
+
+    let eu = Client::new("pk_live_eu_x").unwrap();
+    assert_eq!(
+        eu.google_sign_in_url("https://a.example/cb", Some("s1"), Some("TR")),
+        "https://eu.auth.foxlogin.app/v1/oauth/google/start?publishable_key=pk_live_eu_x&redirect_uri=https%3A%2F%2Fa.example%2Fcb&state=s1&country=TR"
+    );
+    assert!(!eu.google_sign_in_url("https://a.example/cb", None, None).contains("state="));
+
+    let client = Client::builder("pk_live_eu_x").base_url(base_url).build().unwrap();
+    let result = client.exchange_google_code("fx1").await.unwrap();
+    assert!(matches!(result, foxlogin::SignInResult::SignedIn { .. }));
+    assert_eq!(client.get_token().await.unwrap(), Some("at7".to_string()));
+
+    let result = client.complete_google_sign_up("fxc_1", "TR").await.unwrap();
+    let foxlogin::SignInResult::SignedIn { user } = result else { panic!("expected SignedIn") };
+    assert_eq!(user.country, "TR");
+    assert_eq!(user.profile.unwrap()["username"], "ayse");
+    let calls = recorder.calls("/v1/client/oauth/complete").await;
+    assert_eq!(calls[0].body, json!({ "ticket": "fxc_1", "country": "TR" }));
+
+    let app = client.get_app_config().await.unwrap();
+    assert_eq!(recorder.calls("/v1/client/app").await[0].headers.get("x-fox-publishable-key").unwrap(), "pk_live_eu_x");
+    assert!(!app.sign_in.email_code);
+    assert!(app.providers.google.enabled);
+    assert_eq!(app.user_fields.fields["username"].mode, "required");
+    assert_eq!(app.user_fields.custom[0].options.as_deref(), Some(&["free".to_string(), "pro".to_string()][..]));
+}
+
+// ---------------------------------------------------------------------------------------------
+// sign-up sends profile; field errors expose details
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sign_up_sends_profile_and_field_errors_expose_details() {
+    let recorder = Recorder::default();
+    let rec = recorder.clone();
+    let router = Router::new().route(
+        "/v1/client/sign_up",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let rec = rec.clone();
+            async move {
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                let ok = parsed["profile"]["username"] == "ayse";
+                rec.push("/v1/client/sign_up", headers, parsed).await;
+                if ok {
+                    json_response(StatusCode::ACCEPTED, json!({ "status": "verification_sent" }))
+                } else {
+                    json_response(
+                        StatusCode::CONFLICT,
+                        json!({ "error": { "code": "field_taken", "message": "Taken", "details": { "field": "username" } } }),
+                    )
+                }
+            }
+        }),
+    );
+    let base_url = spawn(router).await;
+    let client = Client::builder("pk_live_eu_x").base_url(base_url).build().unwrap();
+
+    let profile = |username: &str| {
+        Some([("username".to_string(), json!(username)), ("plan".to_string(), json!("pro"))].into_iter().collect())
+    };
+    client
+        .sign_up(foxlogin::SignUpInput {
+            email: "a@b.com".into(),
+            password: "pw".into(),
+            country: "TR".into(),
+            profile: profile("ayse"),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(recorder.calls("/v1/client/sign_up").await[0].body["profile"], json!({ "username": "ayse", "plan": "pro" }));
+
+    let err = client
+        .sign_up(foxlogin::SignUpInput {
+            email: "b@b.com".into(),
+            password: "pw".into(),
+            country: "TR".into(),
+            profile: profile("taken"),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 409);
+    assert_eq!(err.code, "field_taken");
+    assert_eq!(err.details_str("field"), Some("username"));
+}

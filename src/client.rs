@@ -2,10 +2,10 @@
 //! publishable key.
 
 use crate::error::Error;
-use crate::transport::{post_json, post_json_no_content};
-use crate::types::{CodeSentResult, Session, SignInResponse, SignInResult, TokenPair, User};
+use crate::transport::{get_json, post_json, post_json_no_content};
+use crate::types::{AppConfig, CodeSentResult, Session, SignInResponse, SignInResult, TokenPair, User};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
@@ -161,7 +161,7 @@ impl<S: SessionStorage> ClientBuilder<S> {
 /// # async fn run() -> Result<(), foxlogin::Error> {
 /// let client = foxlogin::Client::builder("pk_live_eu_abc123").build()?;
 /// client.sign_up(foxlogin::SignUpInput {
-///     email: "a@b.com".into(), password: "s3cret!".into(), country: "DE".into(), name: None,
+///     email: "a@b.com".into(), password: "s3cret!".into(), country: "DE".into(), name: None, profile: None,
 /// }).await?;
 /// match client.verify_sign_up("a@b.com", "123456").await? {
 ///     foxlogin::SignInResult::SignedIn { user } => println!("signed in as {}", user.email),
@@ -301,19 +301,59 @@ impl<S: SessionStorage> Client<S> {
 
     /// Registers a new user. Always resolves to `"verification_sent"`, including when the
     /// email address already has an account, so sign-up cannot be used to enumerate accounts.
+    /// `input.profile` holds the values of the application's user fields (see
+    /// [`Client::get_app_config`]).
     pub async fn sign_up(&self, input: SignUpInput) -> Result<SignUpResult, Error> {
-        post_json(
-            &self.http,
-            &format!("{}/v1/client/sign_up", self.base_url),
-            &self.post_headers(),
-            &json!({
-                "email": input.email,
-                "password": input.password,
-                "country": input.country,
-                "name": input.name,
-            }),
-        )
-        .await
+        let mut body = json!({
+            "email": input.email,
+            "password": input.password,
+            "country": input.country,
+            "name": input.name,
+        });
+        if let Some(profile) = input.profile {
+            body["profile"] = json!(profile);
+        }
+        post_json(&self.http, &format!("{}/v1/client/sign_up", self.base_url), &self.post_headers(), &body).await
+    }
+
+    /// The application's public configuration: name, region, which sign-in methods are on, the
+    /// providers and the user fields the sign-up form should show (off / optional / required).
+    pub async fn get_app_config(&self) -> Result<AppConfig, Error> {
+        get_json(&self.http, &format!("{}/v1/client/app", self.base_url), &self.post_headers()).await
+    }
+
+    /// The URL that starts Google sign-in; redirect the browser to it. `redirect_uri` must be one
+    /// of the application's redirect URLs. Fox Login picks the Google app itself (its own, or the
+    /// application's own when set up in the dashboard), so the URL is the same in both modes.
+    /// Keep `state` in the user's session and compare it on return; `country` is used when
+    /// Google sign-in creates a new user.
+    pub fn google_sign_in_url(&self, redirect_uri: &str, state: Option<&str>, country: Option<&str>) -> String {
+        let mut url = reqwest::Url::parse(&format!("{}/v1/oauth/google/start", self.base_url))
+            .unwrap_or_else(|_| reqwest::Url::parse("https://invalid.foxlogin.app/v1/oauth/google/start").expect("static URL"));
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("publishable_key", &self.key).append_pair("redirect_uri", redirect_uri);
+            if let Some(state) = state.filter(|s| !s.is_empty()) {
+                query.append_pair("state", state);
+            }
+            if let Some(country) = country.filter(|c| !c.is_empty()) {
+                query.append_pair("country", country);
+            }
+        }
+        url.into()
+    }
+
+    /// On the redirect URI: exchanges the `fox_code` query parameter for a session, with the
+    /// same result as [`Client::sign_in`]. When the return carries
+    /// `fox_status=country_required` and `fox_ticket` instead, ask the user's country and call
+    /// [`Client::complete_google_sign_up`]; `fox_error` means the sign-in did not finish.
+    pub async fn exchange_google_code(&self, code: &str) -> Result<SignInResult, Error> {
+        self.complete_sign_in("/v1/client/oauth/token", json!({ "code": code })).await
+    }
+
+    /// New Google user: creates the account in the chosen country and signs in.
+    pub async fn complete_google_sign_up(&self, ticket: &str, country: &str) -> Result<SignInResult, Error> {
+        self.complete_sign_in("/v1/client/oauth/complete", json!({ "ticket": ticket, "country": country })).await
     }
 
     /// Posts to a sign-in-shaped endpoint and either stores the resulting session or, when the
@@ -476,13 +516,15 @@ impl<S: SessionStorage> Client<S> {
 }
 
 /// The payload for [`Client::sign_up`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SignUpInput {
     pub email: String,
     pub password: String,
     /// An ISO 3166-1 alpha-2 code. Required.
     pub country: String,
     pub name: Option<String>,
+    /// Values of the application's user fields (see [`Client::get_app_config`]). Optional.
+    pub profile: Option<BTreeMap<String, serde_json::Value>>,
 }
 
 /// The result of [`Client::sign_up`]: always `{status: "verification_sent"}`.

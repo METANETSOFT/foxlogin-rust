@@ -4,7 +4,7 @@
 
 use crate::error::Error;
 use crate::transport::{get_json, post_json};
-use crate::types::User;
+use crate::types::{CountryRestriction, User};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -26,14 +26,6 @@ pub struct Application {
     pub country_restriction: CountryRestriction,
     pub publishable_key: String,
     pub created_at: String,
-}
-
-/// Limits which countries may sign up to an application.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CountryRestriction {
-    pub mode: String, // "all" or "only_listed"
-    #[serde(default)]
-    pub countries: Vec<String>,
 }
 
 /// Builds an [`AdminClient`]. Created with [`AdminClient::builder`].
