@@ -553,7 +553,7 @@ async fn google_start_url_code_exchange_country_step_and_app_config() {
     assert!(!eu.google_sign_in_url("https://a.example/cb", None, None).contains("state="));
 
     let client = Client::builder("pk_live_eu_x").base_url(base_url).build().unwrap();
-    let result = client.exchange_google_code("fx1").await.unwrap();
+    let result = client.exchange_google_code("fx1", None).await.unwrap();
     assert!(matches!(result, foxlogin::SignInResult::SignedIn { .. }));
     assert_eq!(client.get_token().await.unwrap(), Some("at7".to_string()));
 
@@ -600,7 +600,8 @@ async fn sign_up_sends_profile_and_field_errors_expose_details() {
         }),
     );
     let base_url = spawn(router).await;
-    let client = Client::builder("pk_live_eu_x").base_url(base_url).build().unwrap();
+    // Country TR is stored in the TR region: point both regions at the test server.
+    let client = Client::builder("pk_live_eu_x").base_url(base_url.clone()).region_host("TR", &base_url).build().unwrap();
 
     let profile = |username: &str| {
         Some([("username".to_string(), json!(username)), ("plan".to_string(), json!("pro"))].into_iter().collect())
@@ -630,4 +631,271 @@ async fn sign_up_sends_profile_and_field_errors_expose_details() {
     assert_eq!(err.status, 409);
     assert_eq!(err.code, "field_taken");
     assert_eq!(err.details_str("field"), Some("username"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// profile: read and update with the access token
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn profile_read_and_update_with_the_access_token() {
+    let recorder = Recorder::default();
+    let rec = recorder.clone();
+    let router = Router::new()
+        .route("/v1/client/sign_in", post(|| async { json_response(StatusCode::OK, session_body("at1", "rt1", 600)) }))
+        .route(
+            "/v1/client/profile",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers.get("authorization").unwrap(), "Bearer at1");
+                let mut u = test_user();
+                u["profile"] = json!({ "username": "a" });
+                json_response(StatusCode::OK, u)
+            })
+            .patch(move |headers: HeaderMap, body: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    rec.push("/v1/client/profile", headers, parsed.clone()).await;
+                    let mut u = test_user();
+                    u["name"] = parsed["name"].clone();
+                    u["profile"] = parsed["profile"].clone();
+                    json_response(StatusCode::OK, u)
+                }
+            }),
+        );
+    let base_url = spawn(router).await;
+    let client = Client::builder("pk_live_eu_x").base_url(base_url).build().unwrap();
+
+    let err = client.get_profile().await.unwrap_err();
+    assert_eq!(err.code, "signed_out");
+    assert_eq!(err.status, 401);
+
+    client.sign_in("a@b.com", "pw").await.unwrap();
+    assert_eq!(client.get_profile().await.unwrap().profile.unwrap()["username"], "a");
+
+    let user = client
+        .update_profile(foxlogin::UpdateProfileInput {
+            name: Some("Ece".into()),
+            profile: Some([("username".to_string(), json!("ece"))].into_iter().collect()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(user.name.as_deref(), Some("Ece"));
+    let stored = client.state().await.user.unwrap();
+    assert_eq!(stored.profile.unwrap()["username"], "ece");
+
+    let calls = recorder.calls("/v1/client/profile").await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].headers.get("authorization").unwrap(), "Bearer at1");
+    assert_eq!(calls[0].body, json!({ "name": "Ece", "profile": { "username": "ece" } }));
+}
+
+// ---------------------------------------------------------------------------------------------
+// multi-region: sign-up goes to the country's region, sign-in to the address's region
+// ---------------------------------------------------------------------------------------------
+
+/// A mock region host: records "<region> <path>" for every request.
+fn region_router(region: &'static str, hits: Arc<Mutex<Vec<String>>>) -> Router {
+    let is_tr = region == "tr";
+    let tr_user = || {
+        let mut u = test_user();
+        u["id"] = json!("usr_tr_1");
+        u["region"] = json!("TR");
+        u["country"] = json!("TR");
+        u
+    };
+    let pair = |n: u32| {
+        json!({
+            "session_id": "ses_1", "access_token": format!("at{n}"), "refresh_token": format!("rt{n}"),
+            "token_type": "Bearer", "expires_in": 600,
+        })
+    };
+    Router::new().fallback(move |uri: axum::http::Uri, body: Bytes| {
+        let hits = hits.clone();
+        async move {
+            let path = uri.path().to_string();
+            hits.lock().await.push(format!("{region} {path}"));
+            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            match path.as_str() {
+                "/v1/client/app" => json_response(StatusCode::OK, json!({
+                    "id": "app_1", "name": "A", "region": "EU",
+                    "sign_in": { "password": true, "email_code": true },
+                    "providers": { "google": { "enabled": false } },
+                    "user_fields": { "fields": {}, "custom": [] },
+                    "country_restriction": { "mode": "all", "countries": [] },
+                    "regions": {
+                        "hosts": { "EU": "https://eu.auth.foxlogin.app", "TR": "https://tr.auth.foxlogin.app" },
+                        "countries": { "TR": "TR" }, "default": "EU",
+                    },
+                })),
+                "/v1/client/sign_up" if is_tr => json_response(StatusCode::ACCEPTED, json!({ "status": "verification_sent" })),
+                "/v1/client/sign_up" => json_response(
+                    StatusCode::CONFLICT,
+                    json!({ "error": { "code": "wrong_region", "message": "x", "details": { "region": "TR", "host": "https://tr.auth.foxlogin.app" } } }),
+                ),
+                "/v1/client/sign_up/verify" | "/v1/client/sign_in" if is_tr => {
+                    let mut s = pair(3);
+                    s["user"] = tr_user();
+                    json_response(StatusCode::OK, s)
+                }
+                "/v1/client/sign_up/verify" | "/v1/client/sign_in" => {
+                    json_response(StatusCode::UNAUTHORIZED, json!({ "error": { "code": "invalid_credentials", "message": "x" } }))
+                }
+                "/v1/client/locate" => {
+                    let tr = body["email"].as_str().unwrap_or_default().ends_with(".tr");
+                    json_response(StatusCode::OK, json!({
+                        "region": if tr { "TR" } else { "EU" },
+                        "host": if tr { "https://tr.auth.foxlogin.app" } else { "https://eu.auth.foxlogin.app" },
+                    }))
+                }
+                "/v1/client/token" => json_response(StatusCode::OK, pair(4)),
+                "/v1/client/sign_out" => StatusCode::NO_CONTENT.into_response(),
+                _ => json_response(StatusCode::NOT_FOUND, json!({ "error": { "code": "not_found", "message": "x" } })),
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn multi_region_sign_up_goes_to_the_countrys_region_and_sign_in_to_the_addresss_region() {
+    let hits: Arc<Mutex<Vec<String>>> = Arc::default();
+    let eu = spawn(region_router("eu", hits.clone())).await;
+    let tr = spawn(region_router("tr", hits.clone())).await;
+    let build = || Client::builder("pk_live_eu_x").region_host("EU", &eu).region_host("tr", format!("{tr}/")).build().unwrap();
+    let has = |hits: &[String], h: &str| hits.iter().any(|x| x == h);
+
+    let client = build();
+    assert_eq!(client.base_url(), eu);
+    assert_eq!(client.region_for_country("tr").await, "TR");
+    assert_eq!(client.region_for_country("DE").await, "EU");
+
+    client
+        .sign_up(foxlogin::SignUpInput {
+            email: "ayse@anka.com.tr".into(),
+            password: "correct horse battery".into(),
+            country: "tr".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    {
+        let h = hits.lock().await;
+        assert!(has(&h, "tr /v1/client/sign_up"));
+        assert!(!has(&h, "eu /v1/client/sign_up"), "never sent to the wrong region");
+    }
+
+    client.verify_sign_up("ayse@anka.com.tr", "123456").await.unwrap();
+    assert_eq!(client.state().await.user.unwrap().region, "TR");
+    assert!(!has(&hits.lock().await, "eu /v1/client/locate"), "the sign-up host is remembered");
+    client.refresh().await.unwrap();
+    assert!(has(&hits.lock().await, "tr /v1/client/token"), "refresh at the session's region");
+    client.sign_out().await.unwrap();
+    assert!(has(&hits.lock().await, "tr /v1/client/sign_out"));
+
+    // A fresh client asks where the address lives, then signs in there.
+    let fresh = build();
+    fresh.sign_in("ayse@anka.com.tr", "correct horse battery").await.unwrap();
+    assert!(has(&hits.lock().await, "eu /v1/client/locate"));
+    assert_eq!(fresh.state().await.user.unwrap().id, "usr_tr_1");
+
+    // A sign-up sent to the wrong region is retried once where the server says.
+    hits.lock().await.clear();
+    fresh
+        .sign_up(foxlogin::SignUpInput {
+            email: "mehmet@anka.com.tr".into(),
+            password: "correct horse battery".into(),
+            country: "DE".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.lock().await.iter().filter(|h| h.ends_with("/v1/client/sign_up")).cloned().collect::<Vec<_>>(),
+        vec!["eu /v1/client/sign_up".to_string(), "tr /v1/client/sign_up".to_string()]
+    );
+
+    // Input is checked before anything is sent.
+    hits.lock().await.clear();
+    let err = fresh
+        .sign_up(foxlogin::SignUpInput {
+            email: "not-an-email".into(),
+            password: "x".repeat(10),
+            country: "DE".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!((err.code.as_str(), err.status, err.details_str("field")), ("invalid_email", 0, Some("email")));
+    let err = fresh
+        .sign_up(foxlogin::SignUpInput {
+            email: "a@b.co".into(),
+            password: "x".repeat(10),
+            country: "DE".into(),
+            profile: Some([("phone".to_string(), json!("0532 123"))].into_iter().collect()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!((err.code.as_str(), err.status, err.details_str("field")), ("invalid_field", 0, Some("phone")));
+    assert!(hits.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn google_code_is_exchanged_at_fox_region_and_check_availability_posts_at_entry() {
+    let hits: Arc<Mutex<Vec<String>>> = Arc::default();
+    let eu_hits = hits.clone();
+    let eu = spawn(Router::new().route(
+        "/v1/client/check",
+        post(move |body: Bytes| {
+            let hits = eu_hits.clone();
+            async move {
+                hits.lock().await.push("eu /v1/client/check".into());
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(parsed, json!({ "field": "phone", "value": "+90 532 123 45 67" }));
+                json_response(StatusCode::OK, json!({ "field": "phone", "value": "+905321234567", "available": true }))
+            }
+        }),
+    ))
+    .await;
+    let tr_hits = hits.clone();
+    let tr = spawn(Router::new().route(
+        "/v1/client/oauth/token",
+        post(move || {
+            let hits = tr_hits.clone();
+            async move {
+                hits.lock().await.push("tr /v1/client/oauth/token".into());
+                let mut s = session_body("at5", "rt5", 600);
+                s["user"]["region"] = json!("TR");
+                json_response(StatusCode::OK, s)
+            }
+        }),
+    ))
+    .await;
+
+    let client = Client::builder("pk_live_eu_x").base_url(&eu).region_host("TR", &tr).build().unwrap();
+    let check = client.check_availability("phone", "+90 532 123 45 67").await.unwrap();
+    assert_eq!(check, foxlogin::Availability { field: "phone".into(), value: "+905321234567".into(), available: true });
+
+    client.exchange_google_code("fx1", Some("tr")).await.unwrap();
+    assert_eq!(*hits.lock().await, vec!["eu /v1/client/check".to_string(), "tr /v1/client/oauth/token".to_string()]);
+}
+
+#[test]
+fn validators() {
+    use foxlogin::{is_valid_email, is_valid_phone, is_valid_username, normalize_phone};
+    assert!(is_valid_email("ayse@anka.com.tr"));
+    assert!(!is_valid_email("ayse@anka"));
+    assert!(!is_valid_email("a b@c.de"));
+    assert!(!is_valid_email("a@b..co"));
+    assert!(is_valid_email("  a@b.co  "));
+    assert!(!is_valid_email("@b.co"));
+    assert!(!is_valid_email("a@.b.co"));
+    assert!(!is_valid_email(&format!("{}@b.co", "a".repeat(65))));
+    assert_eq!(normalize_phone("+90 (532) 123-45-67").as_deref(), Some("+905321234567"));
+    assert!(!is_valid_phone("05321234567"), "needs + and the country code");
+    assert!(is_valid_phone("+1 415 555 2671"));
+    assert!(!is_valid_phone("+0 415 555 2671"));
+    assert!(is_valid_username("ece_k"));
+    assert!(!is_valid_username("ec"));
+    assert!(!is_valid_username("a@b"));
 }

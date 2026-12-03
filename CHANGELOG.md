@@ -2,6 +2,36 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.6.0] - 2026-12-04
+
+This release also brings the profile calls of the JavaScript SDK's 0.5.0 (there was no Rust
+0.5.0).
+
+### Added
+
+- Multi-region: users are stored in their country's region. `sign_up` sends to the region of
+  `country` (and retries once at the host named by a `wrong_region` answer); `sign_in`,
+  `verify_sign_up`, email codes and password reset ask `/v1/client/locate` first (cached per
+  address); refresh, sign-out, 2FA and profile calls go to the session's region. New
+  `Client::region_for_country(country)`, `ClientBuilder::region_host(region, host)` and
+  `AppConfig::regions` (`Regions`). `get_app_config` is cached after the first success.
+- `is_valid_email`, `normalize_phone`, `is_valid_phone`, `is_valid_username` (international
+  phone numbers with the country code) and `Client::check_availability(field, value)` for
+  usernames and phone numbers (returns `Availability`). `sign_up` rejects a malformed email
+  (`invalid_email`) or `profile` phone (`invalid_field`) with status 0 before sending.
+- `Client::get_profile()` and `Client::update_profile(UpdateProfileInput { name, profile })`:
+  the signed-in user reads and changes their own details (only fields the application marks
+  "user can edit"); the stored user is updated and listeners are notified.
+
+### Changed
+
+- **Breaking:** `Client::exchange_google_code(code, region)` takes the `fox_region` query
+  parameter of the redirect URI (`None` keeps the entry host), since the code is issued by the
+  user's region.
+- **Breaking (struct literals):** `AppConfig` has a new `regions` field.
+- `ClientBuilder::base_url` also sets the host of the publishable key's region unless
+  `region_host` overrides it.
+
 ## [0.4.0] - 2026-12-03
 
 ### Added

@@ -13,7 +13,7 @@ or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-foxlogin = "0.4"
+foxlogin = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -72,6 +72,34 @@ client.confirm_password_reset("a@b.com", "654321", "new-password").await?; // en
 persist the session (Keychain, Android Keystore, an encrypted file, ...), and pass it with
 `Client::builder(key).storage(my_storage).build()`.
 
+### Where users are stored
+
+You never pick a region. Each user is stored in the region of the country they choose at
+sign-up (Türkiye → TR, every other country → EU), and the client sends every call to the right
+place: sign-up to the country's region, sign-in and codes to the region that has the address
+(asked once per address), session calls (refresh, sign-out, 2FA, profile) to the user's
+region. Your code is the same for every user. `client.region_for_country("TR").await` tells
+which region a country maps to. For tests or self-hosting, override hosts with
+`Client::builder(key).region_host("EU", "http://localhost:8081").region_host("TR", "http://localhost:8082")`.
+
+### Check input before sending
+
+```rust
+use foxlogin::{is_valid_email, is_valid_phone, is_valid_username, normalize_phone};
+
+assert!(is_valid_email("ayse@anka.com.tr"));
+assert_eq!(normalize_phone("+90 532 123 45 67").as_deref(), Some("+905321234567")); // the country code is required
+assert!(!is_valid_phone("0532 123 45 67"));
+assert!(is_valid_username("ece_k"));
+
+let check = client.check_availability("username", "ece").await?; // Availability { available: true, .. }
+```
+
+`check_availability` works for usernames and phone numbers (unique in the application across
+all regions). Email addresses are never checked this way, so nobody can find out which
+addresses have accounts. `sign_up` rejects a malformed email (`invalid_email`) or phone
+(`invalid_field`, field `phone`) before sending anything.
+
 ### Sign in with Google
 
 ```rust
@@ -81,7 +109,8 @@ let url = client.google_sign_in_url("https://your.app/auth/callback", Some(&stat
 
 // https://your.app/auth/callback — compare the "state" query parameter first, then:
 if let Some(code) = query.get("fox_code") {
-    let result = client.exchange_google_code(code).await?; // SignedIn or MfaRequired
+    // fox_region names the region that issued the code
+    let result = client.exchange_google_code(code, query.get("fox_region").map(String::as_str)).await?; // SignedIn or MfaRequired
 } else if query.get("fox_status").map(String::as_str) == Some("country_required") {
     let result = client.complete_google_sign_up(&query["fox_ticket"], "TR").await?; // ask the user
 } else if let Some(error) = query.get("fox_error") {
@@ -107,6 +136,20 @@ client.sign_up(foxlogin::SignUpInput {
 A missing or invalid field fails with code `missing_field` / `invalid_field` (400) or
 `field_taken` (409); `err.details_str("field")` names the field. A sign-in method that is off
 answers `method_disabled` (403). `User::profile` holds the field values.
+
+### Users edit their profile
+
+```rust
+let me = client.get_profile().await?; // fresh from the server, with `profile`
+client.update_profile(foxlogin::UpdateProfileInput {
+    name: Some("Ece".into()),
+    profile: Some([("username".to_string(), serde_json::json!("ece"))].into_iter().collect()),
+}).await?; // only fields marked "user can edit"
+```
+
+Both need a signed-in user (`signed_out`, 401, otherwise) and update the stored user. Errors:
+`field_not_editable`, `missing_field`, `invalid_field` (400) and `field_taken` (409), with
+`err.details_str("field")` naming the field.
 
 ## Server quick start
 

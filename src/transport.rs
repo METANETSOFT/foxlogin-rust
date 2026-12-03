@@ -89,6 +89,23 @@ where
     Ok(())
 }
 
+/// PATCHes a JSON body and decodes a JSON response.
+pub(crate) async fn patch_json<B, T>(
+    http: &reqwest::Client,
+    url: &str,
+    headers: &[(&'static str, String)],
+    body: &B,
+) -> Result<T, Error>
+where
+    B: Serialize,
+    T: DeserializeOwned,
+{
+    let encoded = serde_json::to_vec(body)
+        .map_err(|e| Error::local("invalid_request", format!("could not encode request body: {e}")))?;
+    let bytes = request_bytes(http, reqwest::Method::PATCH, url, headers, Some(encoded)).await?;
+    decode(&bytes)
+}
+
 /// GETs and decodes a JSON response.
 pub(crate) async fn get_json<T>(
     http: &reqwest::Client,

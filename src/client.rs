@@ -2,8 +2,9 @@
 //! publishable key.
 
 use crate::error::Error;
-use crate::transport::{get_json, post_json, post_json_no_content};
-use crate::types::{AppConfig, CodeSentResult, Session, SignInResponse, SignInResult, TokenPair, User};
+use crate::transport::{get_json, patch_json, post_json, post_json_no_content};
+use crate::types::{AppConfig, Availability, CodeSentResult, Session, SignInResponse, SignInResult, TokenPair, User};
+use crate::validate::{is_valid_email, normalize_phone};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -84,6 +85,10 @@ pub struct AuthState {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct StoredSession {
+    /// Host of the user's region: refresh, sign-out and profile calls go there. Missing in
+    /// sessions stored by older versions; derived from `user.region` then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
     user: User,
     access_token: String,
     refresh_token: String,
@@ -100,21 +105,36 @@ type Listener = Box<dyn Fn(AuthState) + Send + Sync>;
 pub struct ClientBuilder<S: SessionStorage = MemoryStorage> {
     publishable_key: String,
     base_url: Option<String>,
+    region_hosts: HashMap<String, String>,
     storage: S,
     http_client: Option<reqwest::Client>,
 }
 
 impl ClientBuilder<MemoryStorage> {
     fn new(publishable_key: impl Into<String>) -> Self {
-        Self { publishable_key: publishable_key.into(), base_url: None, storage: MemoryStorage::new(), http_client: None }
+        Self {
+            publishable_key: publishable_key.into(),
+            base_url: None,
+            region_hosts: HashMap::new(),
+            storage: MemoryStorage::new(),
+            http_client: None,
+        }
     }
 }
 
 impl<S: SessionStorage> ClientBuilder<S> {
-    /// Overrides the region host derived from the publishable key. Used for tests and
-    /// self-hosting.
+    /// Overrides the entry host derived from the publishable key (the host of the key's region).
+    /// Used for tests and self-hosting.
     pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = Some(base_url.into());
+        self
+    }
+
+    /// Overrides the host of one region, e.g. `.region_host("TR", "http://localhost:8082")`.
+    /// Used for tests and self-hosting; an override wins over the hosts the server reports.
+    pub fn region_host(mut self, region: impl AsRef<str>, host: impl AsRef<str>) -> Self {
+        self.region_hosts
+            .insert(region.as_ref().trim().to_ascii_uppercase(), host.as_ref().trim_end_matches('/').to_string());
         self
     }
 
@@ -126,22 +146,39 @@ impl<S: SessionStorage> ClientBuilder<S> {
 
     /// Overrides where the session is persisted. Defaults to [`MemoryStorage`].
     pub fn storage<S2: SessionStorage>(self, storage: S2) -> ClientBuilder<S2> {
-        ClientBuilder { publishable_key: self.publishable_key, base_url: self.base_url, storage, http_client: self.http_client }
+        ClientBuilder {
+            publishable_key: self.publishable_key,
+            base_url: self.base_url,
+            region_hosts: self.region_hosts,
+            storage,
+            http_client: self.http_client,
+        }
     }
 
     /// Builds the client. Fails if the publishable key does not look like
     /// `pk_live_<region>_...`.
     pub fn build(self) -> Result<Client<S>, Error> {
         let region = region_from_publishable_key(&self.publishable_key)?;
-        let base_url = self
-            .base_url
-            .unwrap_or_else(|| format!("https://{region}.auth.foxlogin.app"))
-            .trim_end_matches('/')
-            .to_string();
+        let entry_region = region.to_ascii_uppercase();
+        let mut host_overrides = self.region_hosts;
+        let base_url = match self.base_url {
+            Some(url) => {
+                let url = url.trim_end_matches('/').to_string();
+                // An explicit entry host is also the host of the key's region, unless that
+                // region has its own override.
+                host_overrides.entry(entry_region).or_insert_with(|| url.clone());
+                url
+            }
+            None => host_overrides.get(&entry_region).cloned().unwrap_or_else(|| format!("https://{region}.auth.foxlogin.app")),
+        };
         let storage_key = format!("foxlogin:{}", self.publishable_key);
 
         Ok(Client {
             base_url,
+            host_overrides,
+            config: Mutex::new(None),
+            email_hosts: Mutex::new(HashMap::new()),
+            mfa_hosts: Mutex::new(HashMap::new()),
             key: self.publishable_key,
             storage: self.storage,
             http: self.http_client.unwrap_or_default(),
@@ -176,6 +213,15 @@ impl<S: SessionStorage> ClientBuilder<S> {
 /// ```
 pub struct Client<S: SessionStorage = MemoryStorage> {
     base_url: String,
+    /// Region (upper case) → host, from [`ClientBuilder::region_host`] / [`ClientBuilder::base_url`].
+    host_overrides: HashMap<String, String>,
+    /// The application's config once fetched successfully (failures are not cached).
+    config: Mutex<Option<AppConfig>>,
+    /// Lower-cased email → host of its region (from sign-up or `locate`), so codes are checked
+    /// where they were sent.
+    email_hosts: Mutex<HashMap<String, String>>,
+    /// MFA token → host that issued it.
+    mfa_hosts: Mutex<HashMap<String, String>>,
     key: String,
     storage: S,
     http: reqwest::Client,
@@ -205,7 +251,8 @@ impl Client<MemoryStorage> {
 }
 
 impl<S: SessionStorage> Client<S> {
-    /// The region host this client talks to.
+    /// The entry host this client talks to (the region of the publishable key). Calls for a
+    /// user go to the host of that user's region instead.
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
@@ -271,8 +318,13 @@ impl<S: SessionStorage> Client<S> {
         [("X-Fox-Publishable-Key", self.key.clone())]
     }
 
-    async fn save(&self, user: User, token: TokenPair) -> Result<(), Error> {
+    async fn save(&self, user: User, token: TokenPair, host: Option<String>) -> Result<(), Error> {
+        let host = match host {
+            Some(h) => Some(h),
+            None => self.session.lock().await.as_ref().and_then(|s| s.host.clone()),
+        };
         let stored = StoredSession {
+            host,
             user: user.clone(),
             access_token: token.access_token.clone(),
             refresh_token: token.refresh_token,
@@ -299,11 +351,106 @@ impl<S: SessionStorage> Client<S> {
         Ok(())
     }
 
+    /// Host of a region: an override, the application's map, or
+    /// `https://<region>.auth.foxlogin.app`.
+    async fn host_of(&self, region: &str) -> String {
+        let r = region.trim().to_ascii_uppercase();
+        if let Some(h) = self.host_overrides.get(&r) {
+            return h.clone();
+        }
+        if let Ok(cfg) = self.get_app_config().await {
+            if let Some(h) = cfg.regions.as_ref().and_then(|g| g.hosts.get(&r)) {
+                return h.trim_end_matches('/').to_string();
+            }
+        }
+        format!("https://{}.auth.foxlogin.app", r.to_ascii_lowercase())
+    }
+
+    /// The override for a region the server named, or the host it reported.
+    fn override_or(&self, region: Option<&str>, host: &str) -> String {
+        region
+            .and_then(|r| self.host_overrides.get(&r.trim().to_ascii_uppercase()))
+            .cloned()
+            .unwrap_or_else(|| host.trim_end_matches('/').to_string())
+    }
+
+    /// Which region a country's users are stored in, from the application's map (see
+    /// [`AppConfig::regions`]); without one, `"TR"` for Türkiye and `"EU"` for every other
+    /// country.
+    pub async fn region_for_country(&self, country: &str) -> String {
+        let c = country.trim().to_ascii_uppercase();
+        if let Ok(cfg) = self.get_app_config().await {
+            if let Some(regions) = cfg.regions {
+                if let Some(r) = regions.countries.get(&c) {
+                    return r.clone();
+                }
+                if !regions.default.is_empty() {
+                    return regions.default;
+                }
+            }
+        }
+        if c == "TR" { "TR".to_string() } else { "EU".to_string() }
+    }
+
+    /// The region host where this address signs in: asks Fox Login (`/v1/client/locate`) once
+    /// per address and caches it. Fox Login answers without telling whether the address has an
+    /// account. Older single-region servers: the entry host.
+    async fn host_for_email(&self, email: &str) -> Result<String, Error> {
+        let k = email.trim().to_lowercase();
+        if let Some(h) = self.email_hosts.lock().await.get(&k) {
+            return Ok(h.clone());
+        }
+        let located: Result<LocateResult, Error> = post_json(
+            &self.http,
+            &format!("{}/v1/client/locate", self.base_url),
+            &self.post_headers(),
+            &json!({ "email": email }),
+        )
+        .await;
+        match located {
+            Ok(r) => {
+                let host = self.override_or(Some(&r.region), &r.host);
+                self.email_hosts.lock().await.insert(k, host.clone());
+                Ok(host)
+            }
+            Err(e) if e.code == "rate_limited" || e.code == "invalid_publishable_key" => Err(e),
+            Err(_) => Ok(self.base_url.clone()),
+        }
+    }
+
+    /// Host of the signed-in user's region (the entry host when signed out).
+    async fn session_host(&self) -> String {
+        let s = self.session.lock().await.as_ref().map(|s| (s.host.clone(), s.user.region.clone()));
+        match s {
+            Some((Some(host), _)) => host,
+            Some((None, region)) => self.host_of(&region).await,
+            None => self.base_url.clone(),
+        }
+    }
+
     /// Registers a new user. Always resolves to `"verification_sent"`, including when the
     /// email address already has an account, so sign-up cannot be used to enumerate accounts.
     /// `input.profile` holds the values of the application's user fields (see
     /// [`Client::get_app_config`]).
+    ///
+    /// The user is stored in the region of `input.country`, so the request goes to that
+    /// region's host. A malformed email fails with code `invalid_email`, and a `phone` in
+    /// `input.profile` that is not an international number fails with `invalid_field`
+    /// (`details["field"] == "phone"`), both with status 0 and before anything is sent.
     pub async fn sign_up(&self, input: SignUpInput) -> Result<SignUpResult, Error> {
+        if !is_valid_email(&input.email) {
+            let mut err = Error::local("invalid_email", "Enter a valid email address.");
+            err.details.insert("field".into(), json!("email"));
+            return Err(err);
+        }
+        if let Some(serde_json::Value::String(phone)) = input.profile.as_ref().and_then(|p| p.get("phone")) {
+            if !phone.trim().is_empty() && normalize_phone(phone).is_none() {
+                let mut err = Error::local("invalid_field", "phone: an international number such as +905321234567.");
+                err.details.insert("field".into(), json!("phone"));
+                return Err(err);
+            }
+        }
+        let email_key = input.email.trim().to_lowercase();
         let mut body = json!({
             "email": input.email,
             "password": input.password,
@@ -313,13 +460,122 @@ impl<S: SessionStorage> Client<S> {
         if let Some(profile) = input.profile {
             body["profile"] = json!(profile);
         }
-        post_json(&self.http, &format!("{}/v1/client/sign_up", self.base_url), &self.post_headers(), &body).await
+        // The user is stored in their country's region: send the sign-up to that region's host.
+        let mut host = self.host_of(&self.region_for_country(&input.country).await).await;
+        let result = match post_json::<_, SignUpResult>(
+            &self.http,
+            &format!("{host}/v1/client/sign_up"),
+            &self.post_headers(),
+            &body,
+        )
+        .await
+        {
+            Err(e) if e.code == "wrong_region" && e.details_str("host").is_some() => {
+                host = self.override_or(e.details_str("region"), e.details_str("host").unwrap_or_default());
+                post_json(&self.http, &format!("{host}/v1/client/sign_up"), &self.post_headers(), &body).await?
+            }
+            other => other?,
+        };
+        self.email_hosts.lock().await.insert(email_key, host);
+        Ok(result)
     }
 
     /// The application's public configuration: name, region, which sign-in methods are on, the
-    /// providers and the user fields the sign-up form should show (off / optional / required).
+    /// providers, the user fields the sign-up form should show (off / optional / required) and
+    /// the regions. Fetched once and cached; a failed fetch is not cached.
     pub async fn get_app_config(&self) -> Result<AppConfig, Error> {
-        get_json(&self.http, &format!("{}/v1/client/app", self.base_url), &self.post_headers()).await
+        let mut cached = self.config.lock().await;
+        if let Some(cfg) = cached.as_ref() {
+            return Ok(cfg.clone());
+        }
+        let cfg: AppConfig =
+            get_json(&self.http, &format!("{}/v1/client/app", self.base_url), &self.post_headers()).await?;
+        *cached = Some(cfg.clone());
+        Ok(cfg)
+    }
+
+    /// Is this username or phone number valid and still free in the application (all
+    /// regions)? `field` is `"username"` or `"phone"`; use it while the user types in a sign-up
+    /// or profile form. Email addresses can't be checked (that would reveal which addresses have
+    /// accounts). An unknown field fails with `invalid_field` (400).
+    ///
+    /// ```no_run
+    /// # async fn run(client: &foxlogin::Client) -> Result<(), foxlogin::Error> {
+    /// let check = client.check_availability("username", "ece").await?;
+    /// if !check.available { /* show "taken" */ }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn check_availability(&self, field: &str, value: &str) -> Result<Availability, Error> {
+        post_json(
+            &self.http,
+            &format!("{}/v1/client/check", self.base_url),
+            &self.post_headers(),
+            &json!({ "field": field, "value": value }),
+        )
+        .await
+    }
+
+    /// The signed-in user, fresh from the server, with their profile. Fails with
+    /// `signed_out` (status 401) when nobody is signed in.
+    pub async fn get_profile(&self) -> Result<User, Error> {
+        let token = self.get_token().await?.ok_or_else(signed_out)?;
+        let user: User = get_json(
+            &self.http,
+            &format!("{}/v1/client/profile", self.session_host().await),
+            &[("Authorization", format!("Bearer {token}"))],
+        )
+        .await?;
+        self.update_stored_user(user.clone()).await?;
+        Ok(user)
+    }
+
+    /// The signed-in user changes their own details: `name` and the application's user fields
+    /// marked "user can edit". An empty name or a `null` profile value removes it unless the
+    /// field is required. Errors: `field_not_editable`, `missing_field`, `invalid_field` (400),
+    /// `field_taken` (409), with `details_str("field")` naming the field; `signed_out` (401)
+    /// when nobody is signed in.
+    ///
+    /// ```no_run
+    /// # async fn run(client: &foxlogin::Client) -> Result<(), foxlogin::Error> {
+    /// let user = client.update_profile(foxlogin::UpdateProfileInput {
+    ///     name: Some("Ece".into()),
+    ///     profile: Some([("username".to_string(), serde_json::json!("ece"))].into_iter().collect()),
+    /// }).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn update_profile(&self, input: UpdateProfileInput) -> Result<User, Error> {
+        let token = self.get_token().await?.ok_or_else(signed_out)?;
+        let mut body = json!({});
+        if let Some(name) = input.name {
+            body["name"] = json!(name);
+        }
+        if let Some(profile) = input.profile {
+            body["profile"] = json!(profile);
+        }
+        let user: User = patch_json(
+            &self.http,
+            &format!("{}/v1/client/profile", self.session_host().await),
+            &[("Authorization", format!("Bearer {token}"))],
+            &body,
+        )
+        .await?;
+        self.update_stored_user(user.clone()).await?;
+        Ok(user)
+    }
+
+    async fn update_stored_user(&self, user: User) -> Result<(), Error> {
+        let raw = {
+            let mut session = self.session.lock().await;
+            let Some(s) = session.as_mut() else { return Ok(()) };
+            s.user = user.clone();
+            serde_json::to_string(&*s)
+                .map_err(|e| Error::local("storage_error", format!("could not encode session: {e}")))?
+        };
+        self.storage.set(&self.storage_key, &raw).await?;
+        self.emit(AuthState { signed_in: true, user: Some(user) }).await;
+        Ok(())
     }
 
     /// The URL that starts Google sign-in; redirect the browser to it. `redirect_uri` must be one
@@ -344,28 +600,46 @@ impl<S: SessionStorage> Client<S> {
     }
 
     /// On the redirect URI: exchanges the `fox_code` query parameter for a session, with the
-    /// same result as [`Client::sign_in`]. When the return carries
-    /// `fox_status=country_required` and `fox_ticket` instead, ask the user's country and call
-    /// [`Client::complete_google_sign_up`]; `fox_error` means the sign-in did not finish.
-    pub async fn exchange_google_code(&self, code: &str) -> Result<SignInResult, Error> {
-        self.complete_sign_in("/v1/client/oauth/token", json!({ "code": code })).await
+    /// same result as [`Client::sign_in`]. Pass the `fox_region` query parameter as `region`:
+    /// the code was issued by the user's region, which may not be the entry one (`None` uses
+    /// the entry host). When the return carries `fox_status=country_required` and `fox_ticket`
+    /// instead, ask the user's country and call [`Client::complete_google_sign_up`];
+    /// `fox_error` means the sign-in did not finish.
+    pub async fn exchange_google_code(&self, code: &str, region: Option<&str>) -> Result<SignInResult, Error> {
+        let host = match region.filter(|r| !r.trim().is_empty()) {
+            Some(r) => self.host_of(r).await,
+            None => self.base_url.clone(),
+        };
+        self.complete_sign_in("/v1/client/oauth/token", json!({ "code": code }), host).await
     }
 
     /// New Google user: creates the account in the chosen country and signs in.
     pub async fn complete_google_sign_up(&self, ticket: &str, country: &str) -> Result<SignInResult, Error> {
-        self.complete_sign_in("/v1/client/oauth/complete", json!({ "ticket": ticket, "country": country })).await
+        self.complete_sign_in(
+            "/v1/client/oauth/complete",
+            json!({ "ticket": ticket, "country": country }),
+            self.base_url.clone(),
+        )
+        .await
     }
 
     /// Posts to a sign-in-shaped endpoint and either stores the resulting session or, when the
     /// account has two-factor authentication on, returns the MFA token without storing
     /// anything.
-    async fn complete_sign_in(&self, path: &str, body: serde_json::Value) -> Result<SignInResult, Error> {
+    async fn complete_sign_in(&self, path: &str, body: serde_json::Value, host: String) -> Result<SignInResult, Error> {
         let response: SignInResponse =
-            post_json(&self.http, &format!("{}{}", self.base_url, path), &self.post_headers(), &body).await?;
+            post_json(&self.http, &format!("{host}{path}"), &self.post_headers(), &body).await?;
         match response {
-            SignInResponse::MfaRequired { mfa_token, .. } => Ok(SignInResult::MfaRequired { mfa_token }),
+            SignInResponse::MfaRequired { mfa_token, .. } => {
+                self.mfa_hosts.lock().await.insert(mfa_token.clone(), host);
+                Ok(SignInResult::MfaRequired { mfa_token })
+            }
             SignInResponse::Session(session) => {
-                self.save(session.user.clone(), session.token).await?;
+                // The session belongs to the user's region (a Google sign-up may be created
+                // elsewhere).
+                let session_host =
+                    if session.user.region.is_empty() { host } else { self.host_of(&session.user.region).await };
+                self.save(session.user.clone(), session.token, Some(session_host)).await?;
                 Ok(SignInResult::SignedIn { user: session.user })
             }
         }
@@ -375,35 +649,40 @@ impl<S: SessionStorage> Client<S> {
     /// [`SignInResult::SignedIn`] (the session is stored) or, when the account has two-factor
     /// authentication on, [`SignInResult::MfaRequired`] — finish with [`Client::verify_mfa`].
     pub async fn verify_sign_up(&self, email: &str, code: &str) -> Result<SignInResult, Error> {
-        self.complete_sign_in("/v1/client/sign_up/verify", json!({ "email": email, "code": code })).await
+        let host = self.host_for_email(email).await?;
+        self.complete_sign_in("/v1/client/sign_up/verify", json!({ "email": email, "code": code }), host).await
     }
 
     /// Authenticates a user. Resolves to [`SignInResult::SignedIn`] (the session is stored) or,
     /// when the account has two-factor authentication on, [`SignInResult::MfaRequired`] —
     /// finish with [`Client::verify_mfa`].
     pub async fn sign_in(&self, email: &str, password: &str) -> Result<SignInResult, Error> {
-        self.complete_sign_in("/v1/client/sign_in", json!({ "email": email, "password": password })).await
+        let host = self.host_for_email(email).await?;
+        self.complete_sign_in("/v1/client/sign_in", json!({ "email": email, "password": password }), host).await
     }
 
     /// Finishes a sign-in that returned [`SignInResult::MfaRequired`]: a 6-digit TOTP code or a
     /// recovery code. Stores the new session and returns the signed-in user.
     pub async fn verify_mfa(&self, mfa_token: &str, code: &str) -> Result<User, Error> {
+        let host = self.mfa_hosts.lock().await.get(mfa_token).cloned().unwrap_or_else(|| self.base_url.clone());
         let session: Session = post_json(
             &self.http,
-            &format!("{}/v1/client/sign_in/mfa", self.base_url),
+            &format!("{host}/v1/client/sign_in/mfa"),
             &self.post_headers(),
             &json!({ "mfa_token": mfa_token, "code": code }),
         )
         .await?;
-        self.save(session.user.clone(), session.token).await?;
+        self.mfa_hosts.lock().await.remove(mfa_token);
+        self.save(session.user.clone(), session.token, Some(host)).await?;
         Ok(session.user)
     }
 
     /// Emails a one-time sign-in code. Always resolves to `{status: "code_sent"}`.
     pub async fn send_sign_in_code(&self, email: &str) -> Result<CodeSentResult, Error> {
+        let host = self.host_for_email(email).await?;
         post_json(
             &self.http,
-            &format!("{}/v1/client/sign_in/email_code", self.base_url),
+            &format!("{host}/v1/client/sign_in/email_code"),
             &self.post_headers(),
             &json!({ "email": email }),
         )
@@ -414,14 +693,16 @@ impl<S: SessionStorage> Client<S> {
     /// Resolves to [`SignInResult::SignedIn`] or [`SignInResult::MfaRequired`], like
     /// [`Client::sign_in`].
     pub async fn sign_in_with_code(&self, email: &str, code: &str) -> Result<SignInResult, Error> {
-        self.complete_sign_in("/v1/client/sign_in/email_code/verify", json!({ "email": email, "code": code })).await
+        let host = self.host_for_email(email).await?;
+        self.complete_sign_in("/v1/client/sign_in/email_code/verify", json!({ "email": email, "code": code }), host).await
     }
 
     /// Emails a password reset code. Always resolves to `{status: "code_sent"}`.
     pub async fn start_password_reset(&self, email: &str) -> Result<CodeSentResult, Error> {
+        let host = self.host_for_email(email).await?;
         post_json(
             &self.http,
-            &format!("{}/v1/client/password_reset", self.base_url),
+            &format!("{host}/v1/client/password_reset"),
             &self.post_headers(),
             &json!({ "email": email }),
         )
@@ -432,9 +713,11 @@ impl<S: SessionStorage> Client<S> {
     /// other sessions and signs in. Resolves to [`SignInResult::SignedIn`] or
     /// [`SignInResult::MfaRequired`], like [`Client::sign_in`].
     pub async fn confirm_password_reset(&self, email: &str, code: &str, password: &str) -> Result<SignInResult, Error> {
+        let host = self.host_for_email(email).await?;
         self.complete_sign_in(
             "/v1/client/password_reset/confirm",
             json!({ "email": email, "code": code, "password": password }),
+            host,
         )
         .await
     }
@@ -475,9 +758,10 @@ impl<S: SessionStorage> Client<S> {
             return Ok(Some(current.access_token));
         }
 
+        let host = self.session_host().await;
         match post_json::<_, TokenPair>(
             &self.http,
-            &format!("{}/v1/client/token", self.base_url),
+            &format!("{host}/v1/client/token"),
             &self.post_headers(),
             &json!({ "refresh_token": current.refresh_token }),
         )
@@ -485,7 +769,7 @@ impl<S: SessionStorage> Client<S> {
         {
             Ok(token) => {
                 let access_token = token.access_token.clone();
-                self.save(current.user, token).await?;
+                self.save(current.user, token, None).await?;
                 Ok(Some(access_token))
             }
             Err(e) if e.status == 401 => {
@@ -501,11 +785,12 @@ impl<S: SessionStorage> Client<S> {
     pub async fn sign_out(&self) -> Result<(), Error> {
         self.ensure_loaded().await;
         let refresh_token = self.session.lock().await.as_ref().map(|s| s.refresh_token.clone());
+        let host = self.session_host().await;
         self.clear().await?;
         if let Some(refresh_token) = refresh_token {
             let _ = post_json_no_content(
                 &self.http,
-                &format!("{}/v1/client/sign_out", self.base_url),
+                &format!("{host}/v1/client/sign_out"),
                 &self.post_headers(),
                 &json!({ "refresh_token": refresh_token }),
             )
@@ -531,4 +816,24 @@ pub struct SignUpInput {
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct SignUpResult {
     pub status: String,
+}
+
+/// The payload for [`Client::update_profile`]. `None` leaves a value unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateProfileInput {
+    /// The new name; `Some("")` removes it.
+    pub name: Option<String>,
+    /// Values of user fields marked "user can edit"; a `null` value removes it unless the
+    /// field is required.
+    pub profile: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct LocateResult {
+    region: String,
+    host: String,
+}
+
+fn signed_out() -> Error {
+    Error::local("signed_out", "Sign in first.").with_status(401)
 }

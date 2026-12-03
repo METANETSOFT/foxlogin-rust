@@ -121,6 +121,33 @@ pub struct AppConfig {
     pub providers: Providers,
     pub user_fields: UserFields,
     pub country_restriction: CountryRestriction,
+    /// Users live in their country's region: hosts per region and the country → region map.
+    /// Missing on older servers (single region).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regions: Option<Regions>,
+}
+
+/// Where an application's users are stored: `hosts` maps a region (`"EU"`, `"TR"`) to its API
+/// host, `countries` maps a country code to a region, and `default` is the region of every
+/// other country.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Regions {
+    #[serde(default)]
+    pub hosts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub countries: BTreeMap<String, String>,
+    #[serde(default)]
+    pub default: String,
+}
+
+/// The answer of [`Client::check_availability`](crate::Client::check_availability): `value` is
+/// the normalised form (for example a phone number in E.164) and `available` tells whether it is
+/// valid and still free in the application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Availability {
+    pub field: String,
+    pub value: String,
+    pub available: bool,
 }
 
 /// Which sign-in methods are on.
