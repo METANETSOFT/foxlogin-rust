@@ -13,7 +13,7 @@ or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-foxlogin = "0.6"
+foxlogin = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -107,19 +107,68 @@ addresses have accounts. `sign_up` rejects a malformed email (`invalid_email`) o
 let state = random_state(); // keep it in the user's session
 let url = client.google_sign_in_url("https://your.app/auth/callback", Some(&state), None);
 
-// https://your.app/auth/callback — compare the "state" query parameter first, then:
-if let Some(code) = query.get("fox_code") {
-    // fox_region names the region that issued the code
-    let result = client.exchange_google_code(code, query.get("fox_region").map(String::as_str)).await?; // SignedIn or MfaRequired
-} else if query.get("fox_status").map(String::as_str) == Some("country_required") {
-    let result = client.complete_google_sign_up(&query["fox_ticket"], "TR").await?; // ask the user
-} else if let Some(error) = query.get("fox_error") {
-    // e.g. "access_denied"
+// https://your.app/auth/callback — pass the full URL and the state you kept:
+match client.handle_redirect(&callback_url, Some(&state)).await? {
+    None => { /* not a Fox Login return */ }
+    Some(GoogleRedirect::SignIn(result)) => { /* SignedIn, MfaRequired or MfaSetupRequired */ }
+    Some(GoogleRedirect::CountryRequired { ticket }) => {
+        client.complete_google_sign_up(CompleteGoogleSignUpInput {
+            ticket, country: Some("TR".into()), ..Default::default() // ask the user first
+        }).await?;
+    }
+    Some(GoogleRedirect::ProfileRequired { ticket, fields, country }) => {
+        // The application requires fields Google doesn't give (`fields`, e.g. ["username"]).
+        // Ask for them (and the country when `country` is None); fix errors and send again.
+        client.complete_google_sign_up(CompleteGoogleSignUpInput {
+            ticket,
+            country: if country.is_none() { Some("TR".into()) } else { None },
+            profile: Some([("username".to_string(), serde_json::json!("ada"))].into_iter().collect()),
+        }).await?;
+    }
+}
+// A `fox_error` (e.g. "access_denied") or a different state comes back as an Error.
+```
+
+`handle_redirect` exchanges `fox_code` at the region named by `fox_region`; you can also call
+`exchange_google_code(code, region)` yourself. Whether Google shows Fox Login's app or your own
+Google app is set in the dashboard; the code is the same in both cases.
+
+### Sign in with an SMS code
+
+```rust
+// Dashboard › Login settings › SMS. Users need a phone number in their profile.
+client.send_sms_code("+905321234567").await?; // invalid_field (status 0) for a bad number
+let result = client.sign_in_with_sms("+905321234567", &code).await?; // like sign_in
+```
+
+The code is sent from (and checked at) the region of the user with that number.
+
+### Only some countries (IP check)
+
+```rust
+// Dashboard › Login settings › General: "Only listed countries" + IP check (sign-up, sign-in).
+let ip = client.check_ip().await?; // IpCheck { country: Some("US"), sign_up_allowed: false, sign_in_allowed: true, ip_check: true }
+if !ip.sign_up_allowed { /* "Sign-up is not available in your country." */ }
+// The server refuses anyway with Error code "ip_country_not_allowed" (403).
+```
+
+### Two-factor authentication
+
+```rust
+// The signed-in user turns 2FA on in their settings:
+let setup = client.setup_totp(None).await?;            // show setup.otpauth_url as a QR code
+let on = client.enable_totp(&code, None).await?;       // first code from the app; show on.recovery_codes once
+client.disable_totp(&code).await?;
+
+// Application policy "required" (dashboard › Login settings › 2FA): a user without 2FA
+// sets it up during sign-in, before getting a session.
+if let SignInResult::MfaSetupRequired { mfa_token } = client.sign_in(email, password).await? {
+    let setup = client.setup_totp(Some(&mfa_token)).await?;
+    let done = client.enable_totp(&code, Some(&mfa_token)).await?; // signed in: done.user
 }
 ```
 
-Whether Google shows Fox Login's app or your own Google app is set in the dashboard; the code is
-the same in both cases.
+`recovery_codes` is empty when the application turned recovery codes off.
 
 ### Sign-up fields
 

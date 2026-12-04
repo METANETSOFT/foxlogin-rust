@@ -2,6 +2,36 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.9.0] - 2026-12-04
+
+This release brings the JavaScript SDK's 0.7.0, 0.8.0 and 0.9.0 (there were no Rust 0.7.0 or
+0.8.0).
+
+### Added
+
+- Two-factor: `Client::setup_totp(mfa_token)` (returns `TotpSetup { secret, otpauth_url }`),
+  `Client::enable_totp(code, mfa_token)` (returns `TotpEnabled { recovery_codes, user }`) and
+  `Client::disable_totp(code)`. Without `mfa_token` they use the signed-in user's access token;
+  with the token from the new `SignInResult::MfaSetupRequired` (application policy "required")
+  they finish the sign-in, and `enable_totp` stores the session. `recovery_codes` is empty when
+  the application turned them off.
+- Google: `Client::handle_redirect(url, expected_state)` reads the redirect URL and returns a
+  `GoogleRedirect`: `SignIn` (the `fox_code` exchanged at `fox_region`), `CountryRequired` or
+  the new `ProfileRequired { ticket, fields, country }` when the application requires fields
+  Google does not give. `fox_error` and a state mismatch (`invalid_state`) are errors.
+- `Client::check_ip()`: the visitor's IP country and whether the application allows sign-up
+  and sign-in from there (`IpCheck`). The server refuses with `ip_country_not_allowed` (403).
+- SMS sign-in: `Client::send_sms_code(phone)` and `Client::sign_in_with_sms(phone, code)`. The
+  number is checked and normalised first (`invalid_field`, status 0), then located with
+  `/v1/client/locate` (cached) and both calls go to that region.
+
+### Changed
+
+- **Breaking:** `SignInResult` has a new variant `MfaSetupRequired { mfa_token }`.
+- **Breaking:** `Client::complete_google_sign_up` takes a `CompleteGoogleSignUpInput { ticket,
+  country, profile }`; `country` is optional when the redirect carried one, and a malformed
+  `phone` in `profile` fails with `invalid_field` before sending.
+
 ## [0.6.0] - 2026-12-04
 
 This release also brings the profile calls of the JavaScript SDK's 0.5.0 (there was no Rust

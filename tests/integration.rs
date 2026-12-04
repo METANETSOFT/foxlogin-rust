@@ -557,7 +557,14 @@ async fn google_start_url_code_exchange_country_step_and_app_config() {
     assert!(matches!(result, foxlogin::SignInResult::SignedIn { .. }));
     assert_eq!(client.get_token().await.unwrap(), Some("at7".to_string()));
 
-    let result = client.complete_google_sign_up("fxc_1", "TR").await.unwrap();
+    let result = client
+        .complete_google_sign_up(foxlogin::CompleteGoogleSignUpInput {
+            ticket: "fxc_1".into(),
+            country: Some("TR".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     let foxlogin::SignInResult::SignedIn { user } = result else { panic!("expected SignedIn") };
     assert_eq!(user.country, "TR");
     assert_eq!(user.profile.unwrap()["username"], "ayse");
@@ -898,4 +905,244 @@ fn validators() {
     assert!(is_valid_username("ece_k"));
     assert!(!is_valid_username("ec"));
     assert!(!is_valid_username("a@b"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// 0.7-0.9: 2FA setup, Google profile_required, IP check, SMS sign-in
+// ---------------------------------------------------------------------------------------------
+
+fn pair(n: u32) -> Value {
+    json!({
+        "session_id": "ses_1", "access_token": format!("at{n}"), "refresh_token": format!("rt{n}"),
+        "token_type": "Bearer", "expires_in": 600,
+    })
+}
+
+#[tokio::test]
+async fn two_factor_required_by_the_application_setup_and_enable_with_the_mfa_token_finish_the_sign_in() {
+    let recorder = Recorder::default();
+    let rec = recorder.clone();
+    let router = Router::new()
+        .route(
+            "/v1/client/sign_in",
+            post(|| async { json_response(StatusCode::OK, json!({ "status": "mfa_setup_required", "mfa_token": "mfa_s1" })) }),
+        )
+        .route(
+            "/v1/client/mfa/totp/setup",
+            post(|body: Bytes| async move {
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                let status = if parsed["mfa_token"] == "mfa_s1" { StatusCode::OK } else { StatusCode::UNAUTHORIZED };
+                json_response(status, json!({ "secret": "ABC", "otpauth_url": "otpauth://totp/x" }))
+            }),
+        )
+        .route(
+            "/v1/client/mfa/totp/enable",
+            post(|body: Bytes| async move {
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                if parsed["mfa_token"] == "mfa_s1" && parsed["code"] == "123456" {
+                    let mut out = pair(9);
+                    out["recovery_codes"] = json!([]);
+                    out["user"] = test_user();
+                    json_response(StatusCode::OK, out)
+                } else {
+                    json_response(StatusCode::OK, json!({}))
+                }
+            }),
+        )
+        .route(
+            "/v1/client/mfa/totp/disable",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.push("/v1/client/mfa/totp/disable", headers, serde_json::from_slice(&body).unwrap()).await;
+                    StatusCode::NO_CONTENT.into_response()
+                }
+            }),
+        );
+    let base_url = spawn(router).await;
+    let client = Client::builder("pk_live_eu_x").base_url(base_url).build().unwrap();
+
+    let err = client.disable_totp("654321").await.unwrap_err();
+    assert_eq!((err.code.as_str(), err.status), ("signed_out", 401));
+
+    let r = client.sign_in("a@b.com", "pw").await.unwrap();
+    assert_eq!(r, foxlogin::SignInResult::MfaSetupRequired { mfa_token: "mfa_s1".into() });
+    assert!(!client.state().await.signed_in);
+
+    let setup = client.setup_totp(Some("mfa_s1")).await.unwrap();
+    assert_eq!(setup, foxlogin::TotpSetup { secret: "ABC".into(), otpauth_url: "otpauth://totp/x".into() });
+
+    let done = client.enable_totp("123456", Some("mfa_s1")).await.unwrap();
+    assert!(done.recovery_codes.is_empty());
+    assert_eq!(done.user.unwrap().id, "usr_eu_1");
+    assert_eq!(client.get_token().await.unwrap(), Some("at9".to_string()));
+
+    // Signed in: the same calls use the access token.
+    client.disable_totp("654321").await.unwrap();
+    let calls = recorder.calls("/v1/client/mfa/totp/disable").await;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].headers.get("authorization").unwrap(), "Bearer at9");
+    assert_eq!(calls[0].body, json!({ "code": "654321" }));
+}
+
+#[tokio::test]
+async fn google_profile_required_carries_the_fields_and_complete_google_sign_up_sends_them() {
+    let recorder = Recorder::default();
+    let rec = recorder.clone();
+    let router = Router::new().route(
+        "/v1/client/oauth/complete",
+        post(move |headers: HeaderMap, body: Bytes| {
+            let rec = rec.clone();
+            async move {
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                rec.push("/v1/client/oauth/complete", headers, parsed.clone()).await;
+                if parsed["profile"]["username"] == "ada" {
+                    let mut out = pair(5);
+                    out["user"] = test_user();
+                    out["user"]["profile"] = json!({ "username": "ada" });
+                    json_response(StatusCode::OK, out)
+                } else {
+                    json_response(StatusCode::OK, json!({}))
+                }
+            }
+        }),
+    );
+    let base_url = spawn(router).await;
+    let client = Client::builder("pk_live_eu_x").base_url(base_url).build().unwrap();
+
+    assert_eq!(client.handle_redirect("https://a.example/cb?x=1", None).await.unwrap(), None);
+    let r = client
+        .handle_redirect(
+            "https://a.example/cb?fox_status=profile_required&fox_ticket=fxc_2&fox_fields=username,phone&fox_country=DE&state=s1",
+            Some("s1"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r,
+        Some(foxlogin::GoogleRedirect::ProfileRequired {
+            ticket: "fxc_2".into(),
+            fields: vec!["username".into(), "phone".into()],
+            country: Some("DE".into()),
+        })
+    );
+    let r = client.handle_redirect("https://a.example/cb?fox_status=country_required&fox_ticket=fxc_3", None).await.unwrap();
+    assert_eq!(r, Some(foxlogin::GoogleRedirect::CountryRequired { ticket: "fxc_3".into() }));
+    let err = client.handle_redirect("https://a.example/cb?fox_error=access_denied&state=s2", Some("s1")).await.unwrap_err();
+    assert_eq!((err.code.as_str(), err.status), ("invalid_state", 400));
+    let err = client.handle_redirect("https://a.example/cb?fox_error=access_denied", None).await.unwrap_err();
+    assert_eq!((err.code.as_str(), err.status, err.retryable), ("access_denied", 400, false));
+
+    let profile = |phone: &str| Some([("username".to_string(), json!("ada")), ("phone".to_string(), json!(phone))].into_iter().collect());
+    let err = client
+        .complete_google_sign_up(foxlogin::CompleteGoogleSignUpInput { ticket: "fxc_2".into(), country: None, profile: profile("0532") })
+        .await
+        .unwrap_err();
+    assert_eq!((err.code.as_str(), err.status, err.details_str("field")), ("invalid_field", 0, Some("phone")));
+    assert!(recorder.calls("/v1/client/oauth/complete").await.is_empty());
+
+    let s = client
+        .complete_google_sign_up(foxlogin::CompleteGoogleSignUpInput {
+            ticket: "fxc_2".into(),
+            country: None,
+            profile: profile("+905321112233"),
+        })
+        .await
+        .unwrap();
+    let foxlogin::SignInResult::SignedIn { user } = s else { panic!("expected SignedIn") };
+    assert_eq!(user.profile.unwrap()["username"], "ada");
+    let calls = recorder.calls("/v1/client/oauth/complete").await;
+    assert_eq!(calls[0].body, json!({ "ticket": "fxc_2", "profile": { "username": "ada", "phone": "+905321112233" } }));
+}
+
+#[tokio::test]
+async fn check_ip_reads_the_ip_country_decision() {
+    let recorder = Recorder::default();
+    let rec = recorder.clone();
+    let router = Router::new().route(
+        "/v1/client/ip",
+        get(move |headers: HeaderMap| {
+            let rec = rec.clone();
+            async move {
+                rec.push("/v1/client/ip", headers, Value::Null).await;
+                json_response(
+                    StatusCode::OK,
+                    json!({ "country": "US", "sign_up_allowed": false, "sign_in_allowed": true, "ip_check": true }),
+                )
+            }
+        }),
+    );
+    let base_url = spawn(router).await;
+    let client = Client::builder("pk_live_eu_x").base_url(base_url).build().unwrap();
+
+    let ip = client.check_ip().await.unwrap();
+    assert_eq!(
+        ip,
+        foxlogin::IpCheck { country: Some("US".into()), sign_up_allowed: false, sign_in_allowed: true, ip_check: true }
+    );
+    let calls = recorder.calls("/v1/client/ip").await;
+    assert_eq!(calls.len(), 1, "a GET");
+    assert_eq!(calls[0].headers.get("x-fox-publishable-key").unwrap(), "pk_live_eu_x");
+}
+
+#[tokio::test]
+async fn sms_sign_in_locates_by_phone_sends_and_verifies() {
+    let hits: Arc<Mutex<Vec<String>>> = Arc::default();
+    let eu_hits = hits.clone();
+    let eu = spawn(Router::new().route(
+        "/v1/client/locate",
+        post(move |body: Bytes| {
+            let hits = eu_hits.clone();
+            async move {
+                hits.lock().await.push("eu /v1/client/locate".into());
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(parsed, json!({ "phone": "+905321234567" }));
+                json_response(StatusCode::OK, json!({ "region": "TR", "host": "https://tr.auth.foxlogin.app" }))
+            }
+        }),
+    ))
+    .await;
+    let tr_hits = hits.clone();
+    let tr = spawn(Router::new().fallback(move |uri: axum::http::Uri, body: Bytes| {
+        let hits = tr_hits.clone();
+        async move {
+            let path = uri.path().to_string();
+            hits.lock().await.push(format!("tr {path}"));
+            let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            match path.as_str() {
+                "/v1/client/sign_in/sms" => {
+                    assert_eq!(parsed, json!({ "phone": "+905321234567" }));
+                    json_response(StatusCode::ACCEPTED, json!({ "status": "code_sent" }))
+                }
+                "/v1/client/sign_in/sms/verify" if parsed["code"] == "123456" => {
+                    let mut s = pair(3);
+                    s["user"] = test_user();
+                    s["user"]["region"] = json!("TR");
+                    json_response(StatusCode::OK, s)
+                }
+                _ => json_response(StatusCode::BAD_REQUEST, json!({ "error": { "code": "invalid_code", "message": "x" } })),
+            }
+        }
+    }))
+    .await;
+    let client = Client::builder("pk_live_eu_x").base_url(&eu).region_host("TR", &tr).build().unwrap();
+
+    let err = client.send_sms_code("0532").await.unwrap_err();
+    assert_eq!((err.code.as_str(), err.status, err.details_str("field")), ("invalid_field", 0, Some("phone")));
+    assert!(hits.lock().await.is_empty(), "nothing sent for a bad number");
+
+    let sent = client.send_sms_code("+90 532 123 45 67").await.unwrap();
+    assert_eq!(sent.status, "code_sent");
+    let r = client.sign_in_with_sms("+905321234567", "123456").await.unwrap();
+    assert!(matches!(r, foxlogin::SignInResult::SignedIn { .. }));
+    assert_eq!(client.get_token().await.unwrap(), Some("at3".to_string()));
+    assert_eq!(
+        *hits.lock().await,
+        vec![
+            "eu /v1/client/locate".to_string(),
+            "tr /v1/client/sign_in/sms".to_string(),
+            "tr /v1/client/sign_in/sms/verify".to_string(),
+        ],
+        "located once, then both calls at the phone's region"
+    );
 }

@@ -3,7 +3,10 @@
 
 use crate::error::Error;
 use crate::transport::{get_json, patch_json, post_json, post_json_no_content};
-use crate::types::{AppConfig, Availability, CodeSentResult, Session, SignInResponse, SignInResult, TokenPair, User};
+use crate::types::{
+    AppConfig, Availability, CodeSentResult, GoogleRedirect, IpCheck, MfaStatus, Session, SignInResponse, SignInResult,
+    TokenPair, TotpEnabled, TotpSetup, User,
+};
 use crate::validate::{is_valid_email, normalize_phone};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -205,6 +208,10 @@ impl<S: SessionStorage> ClientBuilder<S> {
 ///     foxlogin::SignInResult::MfaRequired { mfa_token } => {
 ///         // ask the user for a TOTP code, then:
 ///         client.verify_mfa(&mfa_token, "123456").await?;
+///     }
+///     foxlogin::SignInResult::MfaSetupRequired { mfa_token } => {
+///         // show the QR code from client.setup_totp(Some(&mfa_token)), then:
+///         client.enable_totp("123456", Some(&mfa_token)).await?;
 ///     }
 /// }
 /// let token = client.get_token().await?; // send to your backend as Bearer
@@ -418,6 +425,31 @@ impl<S: SessionStorage> Client<S> {
         }
     }
 
+    /// The region host of the user with this phone number (SMS sign-in): asks
+    /// `/v1/client/locate` once per number and caches it; the entry host when that fails.
+    async fn host_for_phone(&self, phone: &str) -> Result<String, Error> {
+        let k = format!("phone:{}", normalize_phone(phone).unwrap_or_else(|| phone.trim().to_string()));
+        if let Some(h) = self.email_hosts.lock().await.get(&k) {
+            return Ok(h.clone());
+        }
+        let located: Result<LocateResult, Error> = post_json(
+            &self.http,
+            &format!("{}/v1/client/locate", self.base_url),
+            &self.post_headers(),
+            &json!({ "phone": phone }),
+        )
+        .await;
+        match located {
+            Ok(r) => {
+                let host = self.override_or(Some(&r.region), &r.host);
+                self.email_hosts.lock().await.insert(k, host.clone());
+                Ok(host)
+            }
+            Err(e) if e.code == "rate_limited" || e.code == "invalid_publishable_key" => Err(e),
+            Err(_) => Ok(self.base_url.clone()),
+        }
+    }
+
     /// Host of the signed-in user's region (the entry host when signed out).
     async fn session_host(&self) -> String {
         let s = self.session.lock().await.as_ref().map(|s| (s.host.clone(), s.user.region.clone()));
@@ -445,9 +477,7 @@ impl<S: SessionStorage> Client<S> {
         }
         if let Some(serde_json::Value::String(phone)) = input.profile.as_ref().and_then(|p| p.get("phone")) {
             if !phone.trim().is_empty() && normalize_phone(phone).is_none() {
-                let mut err = Error::local("invalid_field", "phone: an international number such as +905321234567.");
-                err.details.insert("field".into(), json!("phone"));
-                return Err(err);
+                return Err(invalid_phone());
             }
         }
         let email_key = input.email.trim().to_lowercase();
@@ -492,6 +522,22 @@ impl<S: SessionStorage> Client<S> {
             get_json(&self.http, &format!("{}/v1/client/app", self.base_url), &self.post_headers()).await?;
         *cached = Some(cfg.clone());
         Ok(cfg)
+    }
+
+    /// The visitor's IP country and whether the application lets them sign up / sign in from
+    /// there (dashboard: Login settings › General › only listed countries + IP check). Use it to
+    /// explain before the form; the server enforces it anyway (`ip_country_not_allowed`, 403).
+    /// `country` is `None` when unknown.
+    ///
+    /// ```no_run
+    /// # async fn run(client: &foxlogin::Client) -> Result<(), foxlogin::Error> {
+    /// let ip = client.check_ip().await?;
+    /// if !ip.sign_up_allowed { /* "Sign-up is not available in your country." */ }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn check_ip(&self) -> Result<IpCheck, Error> {
+        get_json(&self.http, &format!("{}/v1/client/ip", self.base_url), &self.post_headers()).await
     }
 
     /// Is this username or phone number valid and still free in the application (all
@@ -602,9 +648,8 @@ impl<S: SessionStorage> Client<S> {
     /// On the redirect URI: exchanges the `fox_code` query parameter for a session, with the
     /// same result as [`Client::sign_in`]. Pass the `fox_region` query parameter as `region`:
     /// the code was issued by the user's region, which may not be the entry one (`None` uses
-    /// the entry host). When the return carries `fox_status=country_required` and `fox_ticket`
-    /// instead, ask the user's country and call [`Client::complete_google_sign_up`];
-    /// `fox_error` means the sign-in did not finish.
+    /// the entry host). [`Client::handle_redirect`] reads the whole redirect URL (codes, new
+    /// users and errors) and calls this for you.
     pub async fn exchange_google_code(&self, code: &str, region: Option<&str>) -> Result<SignInResult, Error> {
         let host = match region.filter(|r| !r.trim().is_empty()) {
             Some(r) => self.host_of(r).await,
@@ -613,14 +658,76 @@ impl<S: SessionStorage> Client<S> {
         self.complete_sign_in("/v1/client/oauth/token", json!({ "code": code }), host).await
     }
 
-    /// New Google user: creates the account in the chosen country and signs in.
-    pub async fn complete_google_sign_up(&self, ticket: &str, country: &str) -> Result<SignInResult, Error> {
-        self.complete_sign_in(
-            "/v1/client/oauth/complete",
-            json!({ "ticket": ticket, "country": country }),
-            self.base_url.clone(),
-        )
-        .await
+    /// Call on the page Google sign-in returns to, with its full URL. Returns `Ok(None)` when
+    /// the URL is not a Fox Login return (no `fox_code`, `fox_status` or `fox_error`).
+    /// Otherwise it signs in ([`GoogleRedirect::SignIn`]: signed in, `MfaRequired` or
+    /// `MfaSetupRequired`), or, for a new user, asks first:
+    /// [`GoogleRedirect::CountryRequired`] (the country) or [`GoogleRedirect::ProfileRequired`]
+    /// (the application's required fields, plus the country when `country` is `None`). Then
+    /// call [`Client::complete_google_sign_up`].
+    ///
+    /// Pass the `state` given to [`Client::google_sign_in_url`] (kept in the user's session) as
+    /// `expected_state`: a different `state` fails with `invalid_state` (400). A `fox_error`
+    /// (for example `access_denied`) fails with that code (400).
+    pub async fn handle_redirect(&self, url: &str, expected_state: Option<&str>) -> Result<Option<GoogleRedirect>, Error> {
+        let u = reqwest::Url::parse(url).map_err(|e| Error::local("invalid_url", format!("not a URL: {e}")))?;
+        let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+        if !q.contains_key("fox_code") && !q.contains_key("fox_status") && !q.contains_key("fox_error") {
+            return Ok(None);
+        }
+        if let Some(expected) = expected_state.filter(|s| !s.is_empty()) {
+            if q.get("state").map(String::as_str) != Some(expected) {
+                return Err(Error::local("invalid_state", "The sign-in did not start in this browser. Start again.")
+                    .with_status(400));
+            }
+        }
+        if let Some(err) = q.get("fox_error").filter(|e| !e.is_empty()) {
+            let mut e = Error::local(err, format!("Google sign-in did not finish ({err}).")).with_status(400);
+            e.retryable = err != "access_denied";
+            return Err(e);
+        }
+        let ticket = || q.get("fox_ticket").cloned().unwrap_or_default();
+        match q.get("fox_status").map(String::as_str) {
+            Some("country_required") => return Ok(Some(GoogleRedirect::CountryRequired { ticket: ticket() })),
+            Some("profile_required") => {
+                let fields = q
+                    .get("fox_fields")
+                    .map(|f| f.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect())
+                    .unwrap_or_default();
+                return Ok(Some(GoogleRedirect::ProfileRequired {
+                    ticket: ticket(),
+                    fields,
+                    country: q.get("fox_country").cloned(),
+                }));
+            }
+            _ => {}
+        }
+        // The code was issued by the user's region (`fox_region`), which may not be the entry one.
+        let code = q.get("fox_code").cloned().unwrap_or_default();
+        let result = self.exchange_google_code(&code, q.get("fox_region").map(String::as_str)).await?;
+        Ok(Some(GoogleRedirect::SignIn(result)))
+    }
+
+    /// New Google user: creates the account and signs in. `country` is needed unless the
+    /// redirect carried one; `profile` holds the required fields from
+    /// [`GoogleRedirect::ProfileRequired`] (and optional ones). A `phone` in `profile` that is
+    /// not an international number fails with `invalid_field` (status 0) before sending. Field
+    /// errors from the server (`missing_field`, `invalid_field`, `field_taken`) can be fixed
+    /// and sent again with the same ticket.
+    pub async fn complete_google_sign_up(&self, input: CompleteGoogleSignUpInput) -> Result<SignInResult, Error> {
+        if let Some(serde_json::Value::String(phone)) = input.profile.as_ref().and_then(|p| p.get("phone")) {
+            if !phone.trim().is_empty() && normalize_phone(phone).is_none() {
+                return Err(invalid_phone());
+            }
+        }
+        let mut body = json!({ "ticket": input.ticket });
+        if let Some(country) = input.country {
+            body["country"] = json!(country);
+        }
+        if let Some(profile) = input.profile {
+            body["profile"] = json!(profile);
+        }
+        self.complete_sign_in("/v1/client/oauth/complete", body, self.base_url.clone()).await
     }
 
     /// Posts to a sign-in-shaped endpoint and either stores the resulting session or, when the
@@ -630,9 +737,12 @@ impl<S: SessionStorage> Client<S> {
         let response: SignInResponse =
             post_json(&self.http, &format!("{host}{path}"), &self.post_headers(), &body).await?;
         match response {
-            SignInResponse::MfaRequired { mfa_token, .. } => {
+            SignInResponse::Mfa { status, mfa_token } => {
                 self.mfa_hosts.lock().await.insert(mfa_token.clone(), host);
-                Ok(SignInResult::MfaRequired { mfa_token })
+                Ok(match status {
+                    MfaStatus::MfaRequired => SignInResult::MfaRequired { mfa_token },
+                    MfaStatus::MfaSetupRequired => SignInResult::MfaSetupRequired { mfa_token },
+                })
             }
             SignInResponse::Session(session) => {
                 // The session belongs to the user's region (a Google sign-up may be created
@@ -675,6 +785,84 @@ impl<S: SessionStorage> Client<S> {
         self.mfa_hosts.lock().await.remove(mfa_token);
         self.save(session.user.clone(), session.token, Some(host)).await?;
         Ok(session.user)
+    }
+
+    /// Starts two-factor setup: returns the secret and an `otpauth://` URL to show as a QR code.
+    /// For the signed-in user (`None`), or with the `mfa_token` of
+    /// [`SignInResult::MfaSetupRequired`] during a sign-in in an application that requires 2FA.
+    /// Not active until [`Client::enable_totp`].
+    pub async fn setup_totp(&self, mfa_token: Option<&str>) -> Result<TotpSetup, Error> {
+        let (url, headers, body) = self.mfa_request("/v1/client/mfa/totp/setup", json!({}), mfa_token).await?;
+        post_json(&self.http, &url, &headers, &body).await
+    }
+
+    /// Turns 2FA on with the first code from the authenticator app. Returns the one-time
+    /// recovery codes (empty when the application turned them off) — show them once. With
+    /// `mfa_token` the waiting sign-in finishes too: the session is stored and `user` is the
+    /// signed-in user.
+    pub async fn enable_totp(&self, code: &str, mfa_token: Option<&str>) -> Result<TotpEnabled, Error> {
+        let (url, headers, body) =
+            self.mfa_request("/v1/client/mfa/totp/enable", json!({ "code": code }), mfa_token).await?;
+        let r: serde_json::Value = post_json(&self.http, &url, &headers, &body).await?;
+        let recovery_codes = r
+            .get("recovery_codes")
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            .unwrap_or_default();
+        let mut user = None;
+        if let Some(token) = mfa_token {
+            if r.get("access_token").is_some() {
+                if let Ok(session) = serde_json::from_value::<Session>(r) {
+                    let host = self.mfa_hosts.lock().await.remove(token).unwrap_or_else(|| self.base_url.clone());
+                    self.save(session.user.clone(), session.token, Some(host)).await?;
+                    user = Some(session.user);
+                }
+            }
+        }
+        Ok(TotpEnabled { recovery_codes, user })
+    }
+
+    /// Turns 2FA off for the signed-in user; needs a current code (or a recovery code). Fails
+    /// with `signed_out` (401) when nobody is signed in.
+    pub async fn disable_totp(&self, code: &str) -> Result<(), Error> {
+        let (url, headers, body) = self.mfa_request("/v1/client/mfa/totp/disable", json!({ "code": code }), None).await?;
+        post_json_no_content(&self.http, &url, &headers, &body).await
+    }
+
+    /// A 2FA request: with the access token at the session's region, or (during a sign-in) with
+    /// `mfa_token` in the body, at the host that issued it.
+    async fn mfa_request(
+        &self,
+        path: &str,
+        mut body: serde_json::Value,
+        mfa_token: Option<&str>,
+    ) -> Result<(String, Vec<(&'static str, String)>, serde_json::Value), Error> {
+        if let Some(token) = mfa_token {
+            body["mfa_token"] = json!(token);
+            let host = self.mfa_hosts.lock().await.get(token).cloned().unwrap_or_else(|| self.base_url.clone());
+            return Ok((format!("{host}{path}"), self.post_headers().to_vec(), body));
+        }
+        let token = self.get_token().await?.ok_or_else(signed_out)?;
+        let headers = vec![("X-Fox-Publishable-Key", self.key.clone()), ("Authorization", format!("Bearer {token}"))];
+        Ok((format!("{}{path}", self.session_host().await), headers, body))
+    }
+
+    /// SMS sign-in, step 1: sends a 6-digit code to the user with this phone number
+    /// (international format, e.g. `"+905321234567"`; spaces and dashes are fine). Always
+    /// resolves to `{status: "code_sent"}`, also when no account has the number. A number that
+    /// can't be international fails with `invalid_field` (status 0) before sending. Needs SMS
+    /// sign-in turned on for the application.
+    pub async fn send_sms_code(&self, phone: &str) -> Result<CodeSentResult, Error> {
+        let phone = normalize_phone(phone).ok_or_else(invalid_phone)?;
+        let host = self.host_for_phone(&phone).await?;
+        post_json(&self.http, &format!("{host}/v1/client/sign_in/sms"), &self.post_headers(), &json!({ "phone": phone })).await
+    }
+
+    /// SMS sign-in, step 2: the code from the SMS signs the user in. Resolves like
+    /// [`Client::sign_in`] (a second factor may be needed).
+    pub async fn sign_in_with_sms(&self, phone: &str, code: &str) -> Result<SignInResult, Error> {
+        let phone = normalize_phone(phone).unwrap_or_else(|| phone.to_string());
+        let host = self.host_for_phone(&phone).await?;
+        self.complete_sign_in("/v1/client/sign_in/sms/verify", json!({ "phone": phone, "code": code }), host).await
     }
 
     /// Emails a one-time sign-in code. Always resolves to `{status: "code_sent"}`.
@@ -812,6 +1000,19 @@ pub struct SignUpInput {
     pub profile: Option<BTreeMap<String, serde_json::Value>>,
 }
 
+/// The payload for [`Client::complete_google_sign_up`].
+#[derive(Debug, Clone, Default)]
+pub struct CompleteGoogleSignUpInput {
+    /// `fox_ticket` from the redirect ([`GoogleRedirect::CountryRequired`] /
+    /// [`GoogleRedirect::ProfileRequired`]).
+    pub ticket: String,
+    /// An ISO 3166-1 alpha-2 code; needed unless the redirect carried one.
+    pub country: Option<String>,
+    /// Values of the application's user fields (the required ones from
+    /// [`GoogleRedirect::ProfileRequired`]).
+    pub profile: Option<BTreeMap<String, serde_json::Value>>,
+}
+
 /// The result of [`Client::sign_up`]: always `{status: "verification_sent"}`.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct SignUpResult {
@@ -832,6 +1033,12 @@ pub struct UpdateProfileInput {
 struct LocateResult {
     region: String,
     host: String,
+}
+
+fn invalid_phone() -> Error {
+    let mut err = Error::local("invalid_field", "phone: an international number such as +905321234567.");
+    err.details.insert("field".into(), json!("phone"));
+    err
 }
 
 fn signed_out() -> Error {

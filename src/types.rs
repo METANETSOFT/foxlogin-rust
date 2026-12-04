@@ -40,15 +40,15 @@ pub struct Session {
 }
 
 /// The result of a sign-in step ([`Client::sign_in`], [`Client::verify_sign_up`],
-/// [`Client::sign_in_with_code`], [`Client::confirm_password_reset`]): either the user is
-/// signed in, or the account has two-factor authentication on and a second factor is needed —
-/// nothing is stored for that case. Finish it with [`Client::verify_mfa`].
+/// [`Client::sign_in_with_code`], [`Client::confirm_password_reset`],
+/// [`Client::sign_in_with_sms`]): either the user is signed in, or a second factor is needed —
+/// nothing is stored for those cases.
 ///
 /// [`Client::sign_in`]: crate::Client::sign_in
 /// [`Client::verify_sign_up`]: crate::Client::verify_sign_up
 /// [`Client::sign_in_with_code`]: crate::Client::sign_in_with_code
 /// [`Client::confirm_password_reset`]: crate::Client::confirm_password_reset
-/// [`Client::verify_mfa`]: crate::Client::verify_mfa
+/// [`Client::sign_in_with_sms`]: crate::Client::sign_in_with_sms
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum SignInResult {
@@ -57,39 +57,74 @@ pub enum SignInResult {
     /// The account has two-factor authentication on. Nothing was stored; call
     /// [`Client::verify_mfa`](crate::Client::verify_mfa) with `mfa_token` and the user's code.
     MfaRequired { mfa_token: String },
+    /// The application requires two-factor authentication and this user has none yet. Nothing
+    /// was stored; show the QR code from
+    /// [`Client::setup_totp`](crate::Client::setup_totp)`(Some(&mfa_token))`, then
+    /// [`Client::enable_totp`](crate::Client::enable_totp)`(code, Some(&mfa_token))` signs in.
+    MfaSetupRequired { mfa_token: String },
 }
 
 /// The raw wire shape of a sign-in response: either a [`Session`], or
-/// `{"status":"mfa_required","mfa_token":...}`.
+/// `{"status":"mfa_required"|"mfa_setup_required","mfa_token":...}`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SignInResponse {
-    MfaRequired {
-        #[allow(dead_code)]
-        status: MfaRequiredStatus,
-        mfa_token: String,
-    },
+    Mfa { status: MfaStatus, mfa_token: String },
     Session(Session),
 }
 
-/// Deserializes only from the literal string `"mfa_required"`, so the untagged
-/// [`SignInResponse`] enum does not accidentally match a session body.
-#[derive(Debug, Clone)]
-pub(crate) struct MfaRequiredStatus;
+/// The `status` of a second-factor answer. Deserializes only from `"mfa_required"` or
+/// `"mfa_setup_required"`, so the untagged [`SignInResponse`] enum does not accidentally match
+/// a session body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MfaStatus {
+    MfaRequired,
+    MfaSetupRequired,
+}
 
-impl<'de> Deserialize<'de> for MfaRequiredStatus {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        if s == "mfa_required" {
-            Ok(MfaRequiredStatus)
-        } else {
-            Err(serde::de::Error::custom("expected status \"mfa_required\""))
-        }
-    }
+/// What the page Google sign-in returns to means, from
+/// [`Client::handle_redirect`](crate::Client::handle_redirect).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum GoogleRedirect {
+    /// The Google code was exchanged: signed in, or a second factor is needed.
+    SignIn(SignInResult),
+    /// A new user: ask for their country, then call
+    /// [`Client::complete_google_sign_up`](crate::Client::complete_google_sign_up).
+    CountryRequired { ticket: String },
+    /// A new user and the application requires fields Google does not give (`fields`, e.g.
+    /// `["username"]`), plus the country when `country` is `None`. Ask for them, then call
+    /// [`Client::complete_google_sign_up`](crate::Client::complete_google_sign_up).
+    ProfileRequired { ticket: String, fields: Vec<String>, country: Option<String> },
+}
+
+/// Two-factor setup data from [`Client::setup_totp`](crate::Client::setup_totp): show
+/// `otpauth_url` as a QR code (or `secret` for manual entry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpSetup {
+    pub secret: String,
+    pub otpauth_url: String,
+}
+
+/// The answer of [`Client::enable_totp`](crate::Client::enable_totp): the one-time recovery
+/// codes (empty when the application turned them off) and, when 2FA was set up during a
+/// sign-in, the signed-in user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TotpEnabled {
+    pub recovery_codes: Vec<String>,
+    pub user: Option<User>,
+}
+
+/// The answer of [`Client::check_ip`](crate::Client::check_ip): the visitor's IP country
+/// (`None` when unknown) and whether the application lets them sign up / sign in from there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpCheck {
+    pub country: Option<String>,
+    pub sign_up_allowed: bool,
+    pub sign_in_allowed: bool,
+    pub ip_check: bool,
 }
 
 /// `{"status": "code_sent"}`, returned by [`Client::send_sign_in_code`] and

@@ -24,15 +24,15 @@ mod admin;
 
 pub use error::Error;
 pub use types::{
-    AppConfig, Availability, CodeSentResult, CountryRestriction, CustomField, FieldRule, ProviderState, Providers, Regions,
-    Session, SignInMethods, SignInResult, TokenPair, User, UserFields,
+    AppConfig, Availability, CodeSentResult, CountryRestriction, CustomField, FieldRule, GoogleRedirect, IpCheck, ProviderState,
+    Providers, Regions, Session, SignInMethods, SignInResult, TokenPair, TotpEnabled, TotpSetup, User, UserFields,
 };
 pub use validate::{is_valid_email, is_valid_phone, is_valid_username, normalize_phone};
 
 #[cfg(feature = "client")]
 pub use client::{
-    region_from_publishable_key, AuthState, Client, ClientBuilder, MemoryStorage, SessionStorage, SignUpInput, SignUpResult,
-    UpdateProfileInput,
+    region_from_publishable_key, AuthState, Client, ClientBuilder, CompleteGoogleSignUpInput, MemoryStorage, SessionStorage,
+    SignUpInput, SignUpResult, UpdateProfileInput,
 };
 
 #[cfg(feature = "server")]
