@@ -26,6 +26,11 @@ pub struct Application {
     pub country_restriction: CountryRestriction,
     pub publishable_key: String,
     pub created_at: String,
+    /// The signature algorithm of the application's session tokens: `"EdDSA"` or `"ML-DSA-44"`.
+    /// Pin it with [`VerifyOptions::algorithm`](crate::VerifyOptions::algorithm) (feature
+    /// `server`). Missing on older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_alg: Option<String>,
 }
 
 /// Builds an [`AdminClient`]. Created with [`AdminClient::builder`].

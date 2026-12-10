@@ -32,6 +32,8 @@ Pre-release. This release brings the JavaScript SDK's 0.10 contract to Rust.
   `hosted_sign_out_url`).
 - `AppConfig` carries `sign_up`, `password_reset` and `passkeys` settings; `Providers` carries
   Microsoft, GitHub and Apple; `SignInMethods` carries `magic_link`.
+- `Application::token_alg`: the application's token algorithm, to pin with
+  `VerifyOptions::algorithm`.
 - Admin: `batch_users`, `list_user_passkeys`, `delete_user_passkey`, invitations
   (`create_invitation`, `bulk_invitations`, `list_invitations`, `get_invitation`,
   `revoke_invitation`, `resend_invitation`) and providers (`list_providers`, `get_provider`,

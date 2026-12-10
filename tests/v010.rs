@@ -599,6 +599,11 @@ async fn admin_batch_passkeys_invitations_and_providers() {
         "redirect_url": "https://app/join", "inviter_name": "Mehmet", "invited_by": null, "status": "pending", "created_at": "x",
         "expires_at": "y", "sent_at": "x", "send_count": 1, "accepted_at": null, "revoked_at": null, "user_id": null });
 
+    mock.on("GET /v1/applications/app_1", 200, json!({ "id": "app_1", "name": "Anka", "region": "TR", "multi_region": false, "block": "tr",
+        "sector": null, "user_countries": [], "country_restriction": { "mode": "all", "countries": [] }, "publishable_key": "pk_live_tr_x",
+        "created_at": "x", "token_alg": "ML-DSA-44" })).await;
+    assert_eq!(admin.get_application("app_1").await.unwrap().token_alg.as_deref(), Some("ML-DSA-44"));
+
     mock.on("POST /v1/applications/app_1/users/batch", 200, json!({ "data": [user("usr_tr_1", "TR")], "not_found": ["usr_eu_9"], "regions_unavailable": [], "partial": false })).await;
     let batch = admin.batch_users("app_1", &["usr_tr_1", "usr_eu_9"]).await.unwrap();
     assert_eq!((batch.data.len(), batch.not_found.clone(), batch.partial), (1, vec!["usr_eu_9".to_string()], false));
