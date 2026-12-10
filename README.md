@@ -322,7 +322,7 @@ match verify_token(&token, &opts).await {
 
 Tokens are signed with Ed25519 (`EdDSA`) or ML-DSA-44 (`ML-DSA-44`, FIPS 204, keys of type
 `AKP` as in RFC 9964), depending on the application. The key is picked by the token's `kid`
-from the JWKS (cached for ten minutes; an unknown `kid` refetches it at most every 30 seconds)
+from the JWKS (cached for an hour; an unknown `kid` refetches it at most every 30 seconds)
 and must have the token's algorithm. Tokens without a `kid`, with `crit` or `b64` headers, or
 with any other algorithm are refused. ML-DSA-44 is checked with the RustCrypto
 [`ml-dsa`](https://crates.io/crates/ml-dsa) crate.
