@@ -3,8 +3,8 @@
 //! Use it only on the server.
 
 use crate::error::Error;
-use crate::transport::{get_json, post_json};
-use crate::types::{CountryRestriction, User};
+use crate::transport::{call_json, call_no_content, get_json, post_json};
+use crate::types::{CountryRestriction, Passkey, User};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -156,6 +156,143 @@ impl AdminClient {
         )
         .await
     }
+
+    fn app_url(&self, app_id: &str, rest: &str) -> String {
+        format!("{}/v1/applications/{}{rest}", self.base, encode_path(app_id))
+    }
+
+    /// Fetches up to 100 users by id in one call, across regions. Ids that belong to no user of
+    /// the application are in `not_found`; `partial` is true when a region could not be asked
+    /// (`regions_unavailable`).
+    pub async fn batch_users(&self, app_id: &str, ids: &[&str]) -> Result<UserBatch, Error> {
+        post_json(&self.http, &self.app_url(app_id, "/users/batch"), &self.headers(), &json!({ "ids": ids })).await
+    }
+
+    /// The passkeys of a user.
+    pub async fn list_user_passkeys(&self, app_id: &str, user_id: &str) -> Result<Vec<Passkey>, Error> {
+        #[derive(Deserialize)]
+        struct Listing {
+            #[serde(default)]
+            data: Vec<Passkey>,
+        }
+        let listing: Listing =
+            get_json(&self.http, &self.app_url(app_id, &format!("/users/{}/passkeys", encode_path(user_id))), &self.headers()).await?;
+        Ok(listing.data)
+    }
+
+    /// Removes a passkey of a user.
+    pub async fn delete_user_passkey(&self, app_id: &str, user_id: &str, passkey_id: &str) -> Result<(), Error> {
+        let path = format!("/users/{}/passkeys/{}", encode_path(user_id), encode_path(passkey_id));
+        call_no_content(&self.http, reqwest::Method::DELETE, &self.app_url(app_id, &path), &self.headers(), None).await
+    }
+
+    /// Invites one person; Fox Login emails the link.
+    pub async fn create_invitation(&self, app_id: &str, input: CreateInvitationInput) -> Result<UserInvitation, Error> {
+        let mut body = json!({ "email": input.email, "country": input.country });
+        set_opt(&mut body, "name", input.name);
+        set_opt(&mut body, "profile", input.profile);
+        set_opt(&mut body, "labels", input.labels);
+        set_opt(&mut body, "redirect_url", input.redirect_url);
+        set_opt(&mut body, "expires_in_days", input.expires_in_days);
+        set_opt(&mut body, "inviter_name", input.inviter_name);
+        post_json(&self.http, &self.app_url(app_id, "/invitations"), &self.headers(), &body).await
+    }
+
+    /// Invites many addresses with the same settings. One address failing does not fail the
+    /// call: see each item's `status`.
+    pub async fn bulk_invitations(&self, app_id: &str, input: BulkInvitationsInput) -> Result<BulkInvitationsResult, Error> {
+        let mut body = json!({ "emails": input.emails, "country": input.country });
+        set_opt(&mut body, "labels", input.labels);
+        set_opt(&mut body, "redirect_url", input.redirect_url);
+        set_opt(&mut body, "expires_in_days", input.expires_in_days);
+        set_opt(&mut body, "inviter_name", input.inviter_name);
+        post_json(&self.http, &self.app_url(app_id, "/invitations/bulk"), &self.headers(), &body).await
+    }
+
+    /// Lists the application's invitations, newest first.
+    pub async fn list_invitations(&self, app_id: &str, input: ListInvitationsInput) -> Result<InvitationList, Error> {
+        let mut url = reqwest::Url::parse(&self.app_url(app_id, "/invitations"))
+            .map_err(|e| Error::local("invalid_url", format!("not a URL: {e}")))?;
+        {
+            let mut q = url.query_pairs_mut();
+            if let Some(status) = &input.status {
+                q.append_pair("status", status);
+            }
+            if let Some(email) = &input.email {
+                q.append_pair("email", email);
+            }
+            if let Some(limit) = input.limit {
+                q.append_pair("limit", &limit.to_string());
+            }
+            if let Some(cursor) = &input.cursor {
+                q.append_pair("cursor", cursor);
+            }
+        }
+        let mut url = String::from(url);
+        if url.ends_with('?') {
+            url.pop();
+        }
+        get_json(&self.http, &url, &self.headers()).await
+    }
+
+    /// Fetches one invitation.
+    pub async fn get_invitation(&self, app_id: &str, invitation_id: &str) -> Result<UserInvitation, Error> {
+        get_json(&self.http, &self.app_url(app_id, &format!("/invitations/{}", encode_path(invitation_id))), &self.headers()).await
+    }
+
+    /// Revokes a pending invitation: its link stops working.
+    pub async fn revoke_invitation(&self, app_id: &str, invitation_id: &str) -> Result<UserInvitation, Error> {
+        let url = self.app_url(app_id, &format!("/invitations/{}/revoke", encode_path(invitation_id)));
+        call_json(&self.http, reqwest::Method::POST, &url, &self.headers(), None).await
+    }
+
+    /// Sends the invitation email again.
+    pub async fn resend_invitation(&self, app_id: &str, invitation_id: &str) -> Result<UserInvitation, Error> {
+        let url = self.app_url(app_id, &format!("/invitations/{}/resend", encode_path(invitation_id)));
+        call_json(&self.http, reqwest::Method::POST, &url, &self.headers(), None).await
+    }
+
+    /// The social login providers of an application and their state.
+    pub async fn list_providers(&self, app_id: &str) -> Result<Vec<Provider>, Error> {
+        #[derive(Deserialize)]
+        struct Listing {
+            #[serde(default)]
+            data: Vec<Provider>,
+        }
+        let listing: Listing = get_json(&self.http, &self.app_url(app_id, "/providers"), &self.headers()).await?;
+        Ok(listing.data)
+    }
+
+    /// One provider: `"google"`, `"microsoft"`, `"github"` or `"apple"`.
+    pub async fn get_provider(&self, app_id: &str, provider: &str) -> Result<Provider, Error> {
+        get_json(&self.http, &self.app_url(app_id, &format!("/providers/{}", encode_path(provider))), &self.headers()).await
+    }
+
+    /// Turns a provider on or off and sets its mode (`"platform"`: Fox Login's own app,
+    /// `"custom"`: yours, with `credentials`). Secrets are write-only: they are never returned.
+    pub async fn update_provider(&self, app_id: &str, provider: &str, input: UpdateProviderInput) -> Result<Provider, Error> {
+        let mut body = json!({});
+        set_opt(&mut body, "enabled", input.enabled);
+        set_opt(&mut body, "mode", input.mode);
+        if let Some(c) = input.credentials {
+            let mut creds = json!({});
+            set_opt(&mut creds, "client_id", c.client_id);
+            set_opt(&mut creds, "client_secret", c.client_secret);
+            set_opt(&mut creds, "services_id", c.services_id);
+            set_opt(&mut creds, "team_id", c.team_id);
+            set_opt(&mut creds, "key_id", c.key_id);
+            set_opt(&mut creds, "private_key", c.private_key);
+            body["credentials"] = creds;
+        }
+        let url = self.app_url(app_id, &format!("/providers/{}", encode_path(provider)));
+        call_json(&self.http, reqwest::Method::PUT, &url, &self.headers(), Some(&body)).await
+    }
+}
+
+fn set_opt<T: Serialize>(body: &mut serde_json::Value, key: &str, value: Option<T>) {
+    if let Some(v) = value {
+        body[key] = json!(v);
+    }
 }
 
 /// Percent-encodes a URL path segment (just enough to safely embed an application or user id),
@@ -190,4 +327,190 @@ pub struct CreateUserInput {
     pub labels: BTreeMap<String, String>,
     pub password: Option<String>,
     pub email_verified: bool,
+}
+
+/// The answer of [`AdminClient::batch_users`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserBatch {
+    #[serde(default)]
+    pub data: Vec<User>,
+    /// Ids that belong to no user of the application.
+    #[serde(default)]
+    pub not_found: Vec<String>,
+    /// Regions that could not be asked; `partial` is true then.
+    #[serde(default)]
+    pub regions_unavailable: Vec<String>,
+    #[serde(default)]
+    pub partial: bool,
+}
+
+/// An invitation for a person to become a user of an application.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserInvitation {
+    pub id: String,
+    #[serde(default)]
+    pub region: String,
+    pub email: String,
+    #[serde(default)]
+    pub country: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub profile: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub redirect_url: Option<String>,
+    #[serde(default)]
+    pub inviter_name: Option<String>,
+    #[serde(default)]
+    pub invited_by: Option<String>,
+    /// `"pending"`, `"accepted"`, `"revoked"` or `"expired"`.
+    pub status: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub sent_at: Option<String>,
+    #[serde(default)]
+    pub send_count: i64,
+    #[serde(default)]
+    pub accepted_at: Option<String>,
+    #[serde(default)]
+    pub revoked_at: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+}
+
+/// The payload for [`AdminClient::create_invitation`]. Only `email` and `country` are
+/// required.
+#[derive(Debug, Clone, Default)]
+pub struct CreateInvitationInput {
+    pub email: String,
+    pub country: String,
+    pub name: Option<String>,
+    pub profile: Option<BTreeMap<String, serde_json::Value>>,
+    pub labels: Option<BTreeMap<String, String>>,
+    /// The page of yours the invitation link opens; it gets the `fit_…` token.
+    pub redirect_url: Option<String>,
+    pub expires_in_days: Option<u32>,
+    pub inviter_name: Option<String>,
+}
+
+/// The payload for [`AdminClient::bulk_invitations`].
+#[derive(Debug, Clone, Default)]
+pub struct BulkInvitationsInput {
+    pub emails: Vec<String>,
+    pub country: String,
+    pub labels: Option<BTreeMap<String, String>>,
+    pub redirect_url: Option<String>,
+    pub expires_in_days: Option<u32>,
+    pub inviter_name: Option<String>,
+}
+
+/// Why one address of a bulk invitation failed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkInvitationError {
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub details: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The outcome for one address of a bulk invitation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkInvitationItem {
+    pub email: String,
+    /// `"created"` or `"failed"`.
+    pub status: String,
+    #[serde(default)]
+    pub invitation: Option<UserInvitation>,
+    #[serde(default)]
+    pub error: Option<BulkInvitationError>,
+}
+
+/// The answer of [`AdminClient::bulk_invitations`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkInvitationsResult {
+    #[serde(default)]
+    pub data: Vec<BulkInvitationItem>,
+    #[serde(default)]
+    pub created: i64,
+    #[serde(default)]
+    pub failed: i64,
+}
+
+/// Filters for [`AdminClient::list_invitations`]. All optional.
+#[derive(Debug, Clone, Default)]
+pub struct ListInvitationsInput {
+    /// `"pending"`, `"accepted"`, `"revoked"` or `"expired"`.
+    pub status: Option<String>,
+    pub email: Option<String>,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+/// One page of invitations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvitationList {
+    #[serde(default)]
+    pub data: Vec<UserInvitation>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub regions_unavailable: Vec<String>,
+    /// `pending`, `accepted`, `revoked`, `expired`.
+    #[serde(default)]
+    pub counts: BTreeMap<String, i64>,
+}
+
+/// A social login provider of an application. Secrets are never returned.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Provider {
+    /// `"google"`, `"microsoft"`, `"github"` or `"apple"`.
+    pub provider: String,
+    pub enabled: bool,
+    /// `"platform"` or `"custom"`.
+    pub mode: String,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub secret_set: bool,
+    #[serde(default)]
+    pub team_id: Option<String>,
+    #[serde(default)]
+    pub key_id: Option<String>,
+    /// `"ready"` or `"not_configured"`.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub redirect_url: Option<String>,
+    #[serde(default)]
+    pub shown_name: Option<String>,
+}
+
+/// The credentials of your own app at a provider (mode `"custom"`). Write-only. Apple uses
+/// `services_id`, `team_id`, `key_id` and `private_key`; the others `client_id` and
+/// `client_secret`.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderCredentials {
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub services_id: Option<String>,
+    pub team_id: Option<String>,
+    pub key_id: Option<String>,
+    pub private_key: Option<String>,
+}
+
+/// The payload for [`AdminClient::update_provider`]. `None` leaves a value as it is.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateProviderInput {
+    pub enabled: Option<bool>,
+    /// `"platform"` or `"custom"`.
+    pub mode: Option<String>,
+    pub credentials: Option<ProviderCredentials>,
 }

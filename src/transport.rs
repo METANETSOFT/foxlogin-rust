@@ -123,3 +123,44 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     serde_json::from_slice(bytes)
         .map_err(|e| Error::local("invalid_response", format!("could not decode response: {e}")))
 }
+
+/// Sends a request with an optional JSON body and decodes a JSON response.
+pub(crate) async fn call_json<T>(
+    http: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    headers: &[(&'static str, String)],
+    body: Option<&serde_json::Value>,
+) -> Result<T, Error>
+where
+    T: DeserializeOwned,
+{
+    let encoded = match body {
+        Some(b) => Some(
+            serde_json::to_vec(b)
+                .map_err(|e| Error::local("invalid_request", format!("could not encode request body: {e}")))?,
+        ),
+        None => None,
+    };
+    let bytes = request_bytes(http, method, url, headers, encoded).await?;
+    decode(&bytes)
+}
+
+/// Sends a request with an optional JSON body and discards the response body.
+pub(crate) async fn call_no_content(
+    http: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    headers: &[(&'static str, String)],
+    body: Option<&serde_json::Value>,
+) -> Result<(), Error> {
+    let encoded = match body {
+        Some(b) => Some(
+            serde_json::to_vec(b)
+                .map_err(|e| Error::local("invalid_request", format!("could not encode request body: {e}")))?,
+        ),
+        None => None,
+    };
+    request_bytes(http, method, url, headers, encoded).await?;
+    Ok(())
+}

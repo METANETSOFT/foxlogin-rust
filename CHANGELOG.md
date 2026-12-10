@@ -2,6 +2,50 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.10.0-beta.1] - 2026-12-10
+
+Pre-release. This release brings the JavaScript SDK's 0.10 contract to Rust.
+
+### Added
+
+- Token verification picks the key by the token's `kid` and checks the key's own algorithm.
+  Tokens may be signed with Ed25519 (`EdDSA`) or ML-DSA-44 (`ML-DSA-44`, FIPS 204; JWKS keys of
+  type `AKP` as in RFC 9964). ML-DSA-44 is checked with the RustCrypto `ml-dsa` crate. Tokens
+  without a `kid`, with `crit` or `b64` headers, or with any other algorithm are refused.
+- `VerifyOptions::algorithm(TokenAlgorithm)` pins the application's algorithm: a token signed
+  with the other one is refused (`invalid_token`).
+- `JwksKeySource` refetches the JWKS for an unknown `kid`, at most every 30 seconds.
+- `StaticKeySource::with_ml_dsa_44_key` and `StaticKeySource::from_jwks`.
+- `SessionClaims` gains the auth facts `amr`, `auth_time`, `mfa`, `mfa_time`, `email` and
+  `email_verified`; `require_fresh_auth(&claims, &FreshAuthOptions)` answers
+  `step_up_required` (403, `details["factor"]` `"password"` or `"mfa"`).
+- Client: `step_up` (replaces the access token, keeps the refresh token); sign-up in steps
+  (`start_sign_up`, `check_sign_up_code`, `complete_sign_up`); password reset by link
+  (`start_password_reset_with_redirect`, `check_password_reset_link`,
+  `confirm_password_reset_link`); invitations (`lookup_invitation`, `accept_invitation`);
+  `oauth_sign_in_url` for Google, Microsoft, GitHub and Apple (`invalid_provider` otherwise);
+  magic links (`send_magic_link`, `sign_in_with_magic_link`, and `fox_magic` in
+  `handle_redirect`); SMS as a second factor (`send_mfa_sms_code`, `verify_mfa_with_factor`,
+  `setup_sms_mfa`, `enable_sms_mfa`, `send_sms_mfa_code`, `remove_sms_mfa`); passkeys
+  (registration, list, rename, delete, sign-in and second factor); hosted pages
+  (`create_pkce`, `hosted_sign_in_url`, `handle_hosted_redirect`, `exchange_hosted_code`,
+  `hosted_sign_out_url`).
+- `AppConfig` carries `sign_up`, `password_reset` and `passkeys` settings; `Providers` carries
+  Microsoft, GitHub and Apple; `SignInMethods` carries `magic_link`.
+- Admin: `batch_users`, `list_user_passkeys`, `delete_user_passkey`, invitations
+  (`create_invitation`, `bulk_invitations`, `list_invitations`, `get_invitation`,
+  `revoke_invitation`, `resend_invitation`) and providers (`list_providers`, `get_provider`,
+  `update_provider`).
+
+### Changed
+
+- **Breaking:** `SignInResult::MfaRequired` and `SignInResult::MfaSetupRequired` have a new
+  field `factors` (the second factors the user has). Match with `MfaRequired { mfa_token, .. }`.
+- **Breaking:** `SessionClaims` has new fields (struct literals must set them).
+- The stored session keeps the session id (for `hosted_sign_out_url`).
+- `rust-version` is now 1.87 (was 1.85; needed by `ml-dsa`). New dependencies: `ml-dsa` (feature
+  `server`), `base64`, `sha2`, `getrandom`.
+
 ## [0.9.0] - 2026-12-04
 
 This release brings the JavaScript SDK's 0.7.0, 0.8.0 and 0.9.0 (there were no Rust 0.7.0 or

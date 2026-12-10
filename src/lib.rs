@@ -24,23 +24,29 @@ mod admin;
 
 pub use error::Error;
 pub use types::{
-    AppConfig, Availability, CodeSentResult, CountryRestriction, CustomField, FieldRule, GoogleRedirect, IpCheck, ProviderState,
-    Providers, Regions, Session, SignInMethods, SignInResult, TokenPair, TotpEnabled, TotpSetup, User, UserFields,
+    AppConfig, Availability, CodeSentResult, CountryRestriction, CustomField, FieldRule, GoogleRedirect, InvitationApplication,
+    InvitationInfo, InvitationPassword, IpCheck, Passkey, PasskeyChallenge, PasskeySettings, PasswordResetSettings, Pkce,
+    ProviderState, Providers, Regions, Session, SignInMethods, SignInResult, SignUpSettings, SmsMfaEnabled, StepUpResult,
+    TokenPair, TotpEnabled, TotpSetup, User, UserFields,
 };
 pub use validate::{is_valid_email, is_valid_phone, is_valid_username, normalize_phone};
 
 #[cfg(feature = "client")]
 pub use client::{
-    region_from_publishable_key, AuthState, Client, ClientBuilder, CompleteGoogleSignUpInput, MemoryStorage, SessionStorage,
-    SignUpInput, SignUpResult, UpdateProfileInput,
+    create_pkce, region_from_publishable_key, AcceptInvitationInput, AuthState, Client, ClientBuilder, CompleteGoogleSignUpInput,
+    CompleteSignUpInput, HostedRedirectInput, HostedSignInUrlInput, MemoryStorage, OAuthSignInUrlInput, SessionStorage,
+    SignUpInput, SignUpResult, StepUpInput, UpdateProfileInput,
 };
 
 #[cfg(feature = "server")]
 pub use server::{
-    verify_token, JwksKeySource, KeySource, SessionClaims, StaticKeySource, VerifyOptions, DEFAULT_JWKS_URL, ISSUER,
+    require_fresh_auth, verify_token, FreshAuthOptions, JwksKeySource, KeySource, SessionClaims, StaticKeySource, TokenAlgorithm,
+    VerificationKey, VerifyOptions, DEFAULT_JWKS_URL, ISSUER,
 };
 
 #[cfg(feature = "admin")]
 pub use admin::{
-    AdminClient, AdminClientBuilder, Application, CreateApplicationInput, CreateUserInput, ADMIN_BASE_URL,
+    AdminClient, AdminClientBuilder, Application, BulkInvitationError, BulkInvitationItem, BulkInvitationsInput,
+    BulkInvitationsResult, CreateApplicationInput, CreateInvitationInput, CreateUserInput, InvitationList, ListInvitationsInput,
+    Provider, ProviderCredentials, UpdateProviderInput, UserBatch, UserInvitation, ADMIN_BASE_URL,
 };

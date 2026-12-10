@@ -13,7 +13,7 @@ or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-foxlogin = "0.9"
+foxlogin = "0.10.0-beta.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -38,7 +38,7 @@ async fn main() -> Result<(), foxlogin::Error> {
 
     match client.verify_sign_up("a@b.com", "123456").await? {
         foxlogin::SignInResult::SignedIn { user } => println!("signed in as {}", user.email),
-        foxlogin::SignInResult::MfaRequired { mfa_token } => {
+        foxlogin::SignInResult::MfaRequired { mfa_token, .. } => {
             // ask the user for their authenticator app's 6-digit code, then:
             let user = client.verify_mfa(&mfa_token, "123456").await?;
             println!("signed in as {} after MFA", user.email);
@@ -52,7 +52,7 @@ async fn main() -> Result<(), foxlogin::Error> {
 ```
 
 `sign_in`, `verify_sign_up`, `sign_in_with_code` and `confirm_password_reset` all resolve to a
-`SignInResult`: `SignedIn { user }` (the session is stored) or `MfaRequired { mfa_token }`
+`SignInResult`: `SignedIn { user }` (the session is stored) or `MfaRequired { mfa_token, factors }`
 (nothing is stored — ask the user for their code and call `verify_mfa`).
 
 ### Passwordless sign-in and password reset
@@ -61,7 +61,7 @@ async fn main() -> Result<(), foxlogin::Error> {
 client.send_sign_in_code("a@b.com").await?; // always "code_sent"
 match client.sign_in_with_code("a@b.com", "123456").await? {
     foxlogin::SignInResult::SignedIn { user } => { /* ... */ }
-    foxlogin::SignInResult::MfaRequired { mfa_token } => { /* ... */ }
+    foxlogin::SignInResult::MfaRequired { mfa_token, .. } => { /* ... */ }
 }
 
 client.start_password_reset("a@b.com").await?; // always "code_sent"
@@ -152,6 +152,109 @@ if !ip.sign_up_allowed { /* "Sign-up is not available in your country." */ }
 // The server refuses anyway with Error code "ip_country_not_allowed" (403).
 ```
 
+### Sign-up in steps, reset links, magic links and other providers
+
+```rust
+use foxlogin::{CompleteSignUpInput, OAuthSignInUrlInput};
+
+// Sign-up in steps: the address first, then the code, then the password.
+client.start_sign_up("a@b.com", "DE").await?;
+client.check_sign_up_code("a@b.com", "123456").await?; // optional early check
+let result = client.complete_sign_up(CompleteSignUpInput {
+    email: "a@b.com".into(), code: "123456".into(), password: "s3cret!".into(), ..Default::default()
+}).await?;
+
+// Password reset by link: the e-mail links to your redirect URL with a `prt_...` token.
+client.start_password_reset_with_redirect("a@b.com", "https://app.example.com/reset").await?;
+client.check_password_reset_link(&token).await?;            // is the link still good?
+client.confirm_password_reset_link(&token, "n3w-pass!").await?;
+
+// Magic link: the e-mail links back with `fox_magic` and `fox_region`.
+client.send_magic_link("a@b.com", "https://app.example.com/callback").await?;
+// On the callback page, `handle_redirect` signs the user in; it does not check the state,
+// because the link may be opened in another browser.
+
+// Google, Microsoft, GitHub or Apple:
+let url = client.oauth_sign_in_url(&OAuthSignInUrlInput {
+    provider: "github".into(), redirect_uri: "https://app.example.com/callback".into(),
+    state: Some(state.clone()), country: None,
+})?;
+```
+
+Any other provider fails with `invalid_provider` (status 0, `details["field"] == "provider"`).
+`MfaRequired { factors, .. }` lists the second factors the user has (`"totp"`, `"sms"`,
+`"passkey"`); `send_mfa_sms_code(&mfa_token)` sends the SMS code and
+`verify_mfa_with_factor(&mfa_token, code, "sms")` checks it. A signed-in user manages SMS
+two-factor with `setup_sms_mfa`, `enable_sms_mfa`, `send_sms_mfa_code` and `remove_sms_mfa`.
+
+### Passkeys
+
+The client returns the WebAuthn options and sends back the credential your platform's
+authenticator API produced (as JSON); it does not talk to an authenticator itself.
+
+```rust
+let challenge = client.start_passkey_registration().await?;  // signed in
+// ...create the credential with challenge.options...
+let passkey = client.finish_passkey_registration(&challenge.passkey_token, credential, Some("Laptop")).await?;
+client.list_passkeys().await?;
+client.rename_passkey(&passkey.id, "Work laptop").await?;
+client.delete_passkey(&passkey.id).await?;
+
+let challenge = client.start_passkey_sign_in().await?;      // sign in with a passkey
+let result = client.finish_passkey_sign_in(&challenge.passkey_token, assertion).await?;
+// As a second factor: start_passkey_mfa(&mfa_token) / finish_passkey_mfa(...)
+```
+
+### Invitations
+
+An invitation e-mail links to your redirect URL with a `fit_...` token.
+
+```rust
+let info = client.lookup_invitation(&token).await?;   // application, e-mail, whether a password is needed
+let result = client.accept_invitation(foxlogin::AcceptInvitationInput {
+    token, password: Some("s3cret!".into()), ..Default::default()
+}).await?;
+```
+
+Both go to the token's region and follow one `wrong_region` answer.
+
+### Hosted sign-in pages
+
+Fox Login can host the sign-in, sign-up and password reset pages. The client builds the URL
+with S256 PKCE and a state, and exchanges the returned code at the region the page names.
+
+```rust
+use foxlogin::{create_pkce, HostedRedirectInput, HostedSignInUrlInput};
+
+let pkce = create_pkce()?;
+let url = client.hosted_sign_in_url(&HostedSignInUrlInput {
+    redirect_uri: "https://app.example.com/callback".into(),
+    state: state.clone(),
+    code_challenge: pkce.code_challenge.clone(),
+    page: Some("sign-in".into()), // or "sign-up", "reset-password"
+    locale: None,
+})?;
+// keep state and pkce.code_verifier in the user's session, redirect the browser to `url`
+
+// On the callback page (`code`, `state`, `fox_region`):
+let kept = HostedRedirectInput { state, code_verifier: pkce.code_verifier, redirect_uri: "https://app.example.com/callback".into() };
+if let Some(result) = client.handle_hosted_redirect(&callback_url, &kept).await? { /* signed in */ }
+
+let sign_out = client.hosted_sign_out_url("https://app.example.com/", None, None).await?;
+```
+
+A state that does not match fails with `invalid_state` (400); a refused code with
+`invalid_grant` (400, `details["reason"]`).
+
+### Step-up before a sensitive action
+
+```rust
+// The server answered `step_up_required`; confirm it is the user:
+let facts = client.step_up(foxlogin::StepUpInput::Password(password)).await?;
+// or StepUpInput::Code(code) for a TOTP, recovery or SMS code
+// The stored access token is replaced; the refresh token stays the same.
+```
+
 ### Two-factor authentication
 
 ```rust
@@ -162,7 +265,7 @@ client.disable_totp(&code).await?;
 
 // Application policy "required" (dashboard › Login settings › 2FA): a user without 2FA
 // sets it up during sign-in, before getting a session.
-if let SignInResult::MfaSetupRequired { mfa_token } = client.sign_in(email, password).await? {
+if let SignInResult::MfaSetupRequired { mfa_token, .. } = client.sign_in(email, password).await? {
     let setup = client.setup_totp(Some(&mfa_token)).await?;
     let done = client.enable_totp(&code, Some(&mfa_token)).await?; // signed in: done.user
 }
@@ -216,6 +319,38 @@ match verify_token(&token, &opts).await {
     }
 }
 ```
+
+Tokens are signed with Ed25519 (`EdDSA`) or ML-DSA-44 (`ML-DSA-44`, FIPS 204, keys of type
+`AKP` as in RFC 9964), depending on the application. The key is picked by the token's `kid`
+from the JWKS (cached for ten minutes; an unknown `kid` refetches it at most every 30 seconds)
+and must have the token's algorithm. Tokens without a `kid`, with `crit` or `b64` headers, or
+with any other algorithm are refused. ML-DSA-44 is checked with the RustCrypto
+[`ml-dsa`](https://crates.io/crates/ml-dsa) crate.
+
+When you know which algorithm your application signs with, pin it, so a token signed with the
+other one is refused:
+
+```rust
+use foxlogin::{TokenAlgorithm, VerifyOptions};
+
+let opts = VerifyOptions::default().application_id("app_123").algorithm(TokenAlgorithm::MlDsa44);
+```
+
+`SessionClaims` also carries the auth facts: `amr` (e.g. `["pwd", "totp", "mfa"]`), `auth_time`, `mfa`,
+`mfa_time`, `email` and `email_verified`. Before a sensitive action, check them:
+
+```rust
+use std::time::Duration;
+use foxlogin::{require_fresh_auth, FreshAuthOptions};
+
+require_fresh_auth(&claims, &FreshAuthOptions { max_age: Some(Duration::from_secs(300)), ..Default::default() })?;
+// Err: code "step_up_required", status 403, details["factor"] "password" or "mfa".
+// Send it to the client, which calls `step_up` and sends the request again.
+```
+
+For tests or air-gapped setups, `StaticKeySource::new().with_key(kid, ed25519_bytes)`,
+`.with_ml_dsa_44_key(kid, ml_dsa_bytes)` or `StaticKeySource::from_jwks(json)` replace the
+JWKS fetch: `VerifyOptions::default().keys(source)`.
 
 ### axum middleware
 
@@ -282,6 +417,35 @@ let app = org
     .await?;
 ```
 
+### More of the management API
+
+```rust
+let batch = admin.batch_users("app_123", &["usr_1", "usr_2"]).await?;   // batch.data, batch.not_found
+admin.list_user_passkeys("app_123", "usr_1").await?;
+admin.delete_user_passkey("app_123", "usr_1", "pk_1").await?;
+
+let inv = admin.create_invitation("app_123", foxlogin::CreateInvitationInput {
+    email: "new@user.com".into(), country: "TR".into(), ..Default::default()
+}).await?;
+admin.bulk_invitations("app_123", foxlogin::BulkInvitationsInput {
+    emails: vec!["a@b.com".into(), "c@d.com".into()], country: "TR".into(), ..Default::default()
+}).await?; // one item per address, with status "created" or an error
+admin.list_invitations("app_123", foxlogin::ListInvitationsInput { status: Some("pending".into()), ..Default::default() }).await?;
+admin.resend_invitation("app_123", &inv.id).await?;
+admin.revoke_invitation("app_123", &inv.id).await?;
+
+admin.list_providers("app_123").await?;
+admin.update_provider("app_123", "github", foxlogin::UpdateProviderInput {
+    enabled: Some(true),
+    mode: Some("custom".into()),
+    credentials: Some(foxlogin::ProviderCredentials {
+        client_id: Some("Iv1.abc".into()),
+        client_secret: Some(std::env::var("GITHUB_CLIENT_SECRET").unwrap()),
+        ..Default::default()
+    }),
+}).await?;
+```
+
 ## Errors
 
 Every failing call returns a `foxlogin::Error` (implements `std::error::Error`) carrying
@@ -297,7 +461,7 @@ cargo test
 ```
 
 Tests run every HTTP call against a local `axum` server bound to `127.0.0.1:0`, and verify
-tokens signed with a locally generated Ed25519 key pair — nothing talks to the live service.
+tokens signed with locally generated Ed25519 and ML-DSA-44 keys (and the RFC 9964 example) — nothing talks to the live service.
 
 ## License
 

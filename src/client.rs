@@ -14,6 +14,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
+mod flows;
+
+pub use flows::{
+    create_pkce, AcceptInvitationInput, CompleteSignUpInput, HostedRedirectInput, HostedSignInUrlInput, OAuthSignInUrlInput,
+    StepUpInput,
+};
+
 /// Extracts the region from a publishable key such as `"pk_live_eu_abc123"` (`"eu"`). Returns
 /// an [`Error`] (code `"invalid_publishable_key"`) when the key does not match
 /// `pk_(live|test)_<2 lowercase letters>_...`.
@@ -96,6 +103,10 @@ struct StoredSession {
     access_token: String,
     refresh_token: String,
     expires_at_unix_ms: i64,
+    /// Id of the server session (for the hosted sign-out page). Missing in sessions stored by
+    /// versions before 0.10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_id: Option<String>,
 }
 
 fn now_unix_ms() -> i64 {
@@ -205,11 +216,11 @@ impl<S: SessionStorage> ClientBuilder<S> {
 /// }).await?;
 /// match client.verify_sign_up("a@b.com", "123456").await? {
 ///     foxlogin::SignInResult::SignedIn { user } => println!("signed in as {}", user.email),
-///     foxlogin::SignInResult::MfaRequired { mfa_token } => {
+///     foxlogin::SignInResult::MfaRequired { mfa_token, .. } => {
 ///         // ask the user for a TOTP code, then:
 ///         client.verify_mfa(&mfa_token, "123456").await?;
 ///     }
-///     foxlogin::SignInResult::MfaSetupRequired { mfa_token } => {
+///     foxlogin::SignInResult::MfaSetupRequired { mfa_token, .. } => {
 ///         // show the QR code from client.setup_totp(Some(&mfa_token)), then:
 ///         client.enable_totp("123456", Some(&mfa_token)).await?;
 ///     }
@@ -326,11 +337,14 @@ impl<S: SessionStorage> Client<S> {
     }
 
     async fn save(&self, user: User, token: TokenPair, host: Option<String>) -> Result<(), Error> {
-        let host = match host {
-            Some(h) => Some(h),
-            None => self.session.lock().await.as_ref().and_then(|s| s.host.clone()),
+        let (previous_host, previous_session_id) = match self.session.lock().await.as_ref() {
+            Some(s) => (s.host.clone(), s.session_id.clone()),
+            None => (None, None),
         };
+        let host = host.or(previous_host);
+        let session_id = Some(token.session_id.clone()).filter(|s| !s.is_empty()).or(previous_session_id);
         let stored = StoredSession {
+            session_id,
             host,
             user: user.clone(),
             access_token: token.access_token.clone(),
@@ -672,8 +686,13 @@ impl<S: SessionStorage> Client<S> {
     pub async fn handle_redirect(&self, url: &str, expected_state: Option<&str>) -> Result<Option<GoogleRedirect>, Error> {
         let u = reqwest::Url::parse(url).map_err(|e| Error::local("invalid_url", format!("not a URL: {e}")))?;
         let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
-        if !q.contains_key("fox_code") && !q.contains_key("fox_status") && !q.contains_key("fox_error") {
+        if !q.contains_key("fox_code") && !q.contains_key("fox_status") && !q.contains_key("fox_error") && !q.contains_key("fox_magic") {
             return Ok(None);
+        }
+        // A magic link may be opened in another browser than the one that asked for it: no state.
+        if let Some(magic) = q.get("fox_magic").filter(|m| !m.is_empty()) {
+            let result = self.sign_in_with_magic_link(magic, q.get("fox_region").map(String::as_str)).await?;
+            return Ok(Some(GoogleRedirect::SignIn(result)));
         }
         if let Some(expected) = expected_state.filter(|s| !s.is_empty()) {
             if q.get("state").map(String::as_str) != Some(expected) {
@@ -682,8 +701,8 @@ impl<S: SessionStorage> Client<S> {
             }
         }
         if let Some(err) = q.get("fox_error").filter(|e| !e.is_empty()) {
-            let mut e = Error::local(err, format!("Google sign-in did not finish ({err}).")).with_status(400);
-            e.retryable = err != "access_denied";
+            let mut e = Error::local(err, format!("The sign-in did not finish ({err}).")).with_status(400);
+            e.retryable = err != "access_denied" && err != "email_not_verified";
             return Err(e);
         }
         let ticket = || q.get("fox_ticket").cloned().unwrap_or_default();
@@ -737,11 +756,11 @@ impl<S: SessionStorage> Client<S> {
         let response: SignInResponse =
             post_json(&self.http, &format!("{host}{path}"), &self.post_headers(), &body).await?;
         match response {
-            SignInResponse::Mfa { status, mfa_token } => {
+            SignInResponse::Mfa { status, mfa_token, factors } => {
                 self.mfa_hosts.lock().await.insert(mfa_token.clone(), host);
                 Ok(match status {
-                    MfaStatus::MfaRequired => SignInResult::MfaRequired { mfa_token },
-                    MfaStatus::MfaSetupRequired => SignInResult::MfaSetupRequired { mfa_token },
+                    MfaStatus::MfaRequired => SignInResult::MfaRequired { mfa_token, factors },
+                    MfaStatus::MfaSetupRequired => SignInResult::MfaSetupRequired { mfa_token, factors },
                 })
             }
             SignInResponse::Session(session) => {
@@ -774,14 +793,23 @@ impl<S: SessionStorage> Client<S> {
     /// Finishes a sign-in that returned [`SignInResult::MfaRequired`]: a 6-digit TOTP code or a
     /// recovery code. Stores the new session and returns the signed-in user.
     pub async fn verify_mfa(&self, mfa_token: &str, code: &str) -> Result<User, Error> {
+        self.verify_mfa_with(mfa_token, code, None).await
+    }
+
+    /// Like [`Client::verify_mfa`], for the second factor `factor`: `"sms"` for the code texted
+    /// by [`Client::send_mfa_sms_code`].
+    pub async fn verify_mfa_with_factor(&self, mfa_token: &str, code: &str, factor: &str) -> Result<User, Error> {
+        self.verify_mfa_with(mfa_token, code, Some(factor).filter(|f| !f.is_empty())).await
+    }
+
+    async fn verify_mfa_with(&self, mfa_token: &str, code: &str, factor: Option<&str>) -> Result<User, Error> {
         let host = self.mfa_hosts.lock().await.get(mfa_token).cloned().unwrap_or_else(|| self.base_url.clone());
-        let session: Session = post_json(
-            &self.http,
-            &format!("{host}/v1/client/sign_in/mfa"),
-            &self.post_headers(),
-            &json!({ "mfa_token": mfa_token, "code": code }),
-        )
-        .await?;
+        let mut body = json!({ "mfa_token": mfa_token, "code": code });
+        if let Some(factor) = factor {
+            body["factor"] = json!(factor);
+        }
+        let session: Session =
+            post_json(&self.http, &format!("{host}/v1/client/sign_in/mfa"), &self.post_headers(), &body).await?;
         self.mfa_hosts.lock().await.remove(mfa_token);
         self.save(session.user.clone(), session.token, Some(host)).await?;
         Ok(session.user)
@@ -885,16 +913,26 @@ impl<S: SessionStorage> Client<S> {
         self.complete_sign_in("/v1/client/sign_in/email_code/verify", json!({ "email": email, "code": code }), host).await
     }
 
-    /// Emails a password reset code. Always resolves to `{status: "code_sent"}`.
+    /// Emails a password reset code, or a link when the application uses reset links. Always
+    /// resolves to `{status: "code_sent"}` or `{status: "link_sent"}`.
     pub async fn start_password_reset(&self, email: &str) -> Result<CodeSentResult, Error> {
+        self.start_password_reset_with(email, None).await
+    }
+
+    /// Like [`Client::start_password_reset`]; `redirect_url` is the page of yours a reset link
+    /// opens (one of the application's redirect URLs), for applications that use reset links.
+    /// It gets the `prt_…` token: see [`Client::check_password_reset_link`].
+    pub async fn start_password_reset_with_redirect(&self, email: &str, redirect_url: &str) -> Result<CodeSentResult, Error> {
+        self.start_password_reset_with(email, Some(redirect_url).filter(|u| !u.is_empty())).await
+    }
+
+    async fn start_password_reset_with(&self, email: &str, redirect_url: Option<&str>) -> Result<CodeSentResult, Error> {
         let host = self.host_for_email(email).await?;
-        post_json(
-            &self.http,
-            &format!("{host}/v1/client/password_reset"),
-            &self.post_headers(),
-            &json!({ "email": email }),
-        )
-        .await
+        let mut body = json!({ "email": email });
+        if let Some(url) = redirect_url {
+            body["redirect_url"] = json!(url);
+        }
+        post_json(&self.http, &format!("{host}/v1/client/password_reset"), &self.post_headers(), &body).await
     }
 
     /// Sets a new password with the code emailed by [`Client::start_password_reset`], ends all

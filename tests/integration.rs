@@ -405,7 +405,7 @@ async fn mfa_required_is_returned_and_verify_mfa_finishes_the_sign_in() {
     let client = Client::builder("pk_live_eu_x").base_url(base_url).build().unwrap();
 
     let result = client.sign_in("a@b.com", "pw").await.unwrap();
-    let foxlogin::SignInResult::MfaRequired { mfa_token } = result else { panic!("expected MfaRequired") };
+    let foxlogin::SignInResult::MfaRequired { mfa_token, .. } = result else { panic!("expected MfaRequired") };
     assert_eq!(mfa_token, "mfa_abc");
     assert!(!client.state().await.signed_in);
 
@@ -966,7 +966,7 @@ async fn two_factor_required_by_the_application_setup_and_enable_with_the_mfa_to
     assert_eq!((err.code.as_str(), err.status), ("signed_out", 401));
 
     let r = client.sign_in("a@b.com", "pw").await.unwrap();
-    assert_eq!(r, foxlogin::SignInResult::MfaSetupRequired { mfa_token: "mfa_s1".into() });
+    assert_eq!(r, foxlogin::SignInResult::MfaSetupRequired { mfa_token: "mfa_s1".into(), factors: vec![] });
     assert!(!client.state().await.signed_in);
 
     let setup = client.setup_totp(Some("mfa_s1")).await.unwrap();
