@@ -4,7 +4,7 @@
 
 use super::{invalid_phone, signed_out, Client, SessionStorage, SignUpResult, StoredSession};
 use crate::error::Error;
-use crate::transport::{call_json, call_no_content, post_json};
+use crate::transport::{call_json, post_json};
 use crate::types::{
     CodeSentResult, InvitationInfo, Passkey, PasskeyChallenge, Pkce, Session, SignInResult, SmsMfaEnabled, StepUpResult, User,
 };
@@ -165,20 +165,16 @@ impl<S: SessionStorage> Client<S> {
         }
     }
 
-    async fn authed_headers(&self) -> Result<Vec<(&'static str, String)>, Error> {
-        let token = self.get_token().await?.ok_or_else(signed_out)?;
-        Ok(vec![("X-Fox-Publishable-Key", self.key.clone()), ("Authorization", format!("Bearer {token}"))])
-    }
-
-    /// A call for the signed-in user, at their region.
+    /// A call for the signed-in user, at the region the account lives in (follows one
+    /// `wrong_region` answer).
     async fn authed<T: serde::de::DeserializeOwned>(&self, method: Method, path: &str, body: Option<&Value>) -> Result<T, Error> {
-        let headers = self.authed_headers().await?;
-        call_json(&self.http, method, &format!("{}{path}", self.session_host().await), &headers, body).await
+        let token = self.get_token().await?.ok_or_else(signed_out)?;
+        self.at_account_host(method, path, body, Some(&token)).await
     }
 
     async fn authed_no_content(&self, method: Method, path: &str, body: Option<&Value>) -> Result<(), Error> {
-        let headers = self.authed_headers().await?;
-        call_no_content(&self.http, method, &format!("{}{path}", self.session_host().await), &headers, body).await
+        let token = self.get_token().await?.ok_or_else(signed_out)?;
+        self.at_account_host_no_content(method, path, body, Some(&token)).await
     }
 
     async fn mfa_host(&self, mfa_token: &str) -> String {
@@ -382,15 +378,13 @@ impl<S: SessionStorage> Client<S> {
     /// `invalid_field` (status 0) before anything is sent.
     pub async fn setup_sms_mfa(&self, phone: &str, mfa_token: Option<&str>) -> Result<CodeSentResult, Error> {
         let phone = normalize_phone(phone).ok_or_else(invalid_phone)?;
-        let (url, headers, body) = self.mfa_request("/v1/client/mfa/sms/setup", json!({ "phone": phone }), mfa_token).await?;
-        post_json(&self.http, &url, &headers, &body).await
+        self.mfa_post("/v1/client/mfa/sms/setup", json!({ "phone": phone }), mfa_token).await
     }
 
     /// Turns SMS two-factor on with the texted code. With `mfa_token` the waiting sign-in
     /// finishes too: the session is stored and `user` is set.
     pub async fn enable_sms_mfa(&self, code: &str, mfa_token: Option<&str>) -> Result<SmsMfaEnabled, Error> {
-        let (url, headers, body) = self.mfa_request("/v1/client/mfa/sms/enable", json!({ "code": code }), mfa_token).await?;
-        let r: Value = post_json(&self.http, &url, &headers, &body).await?;
+        let r: Value = self.mfa_post("/v1/client/mfa/sms/enable", json!({ "code": code }), mfa_token).await?;
         let phone = r.get("phone").and_then(Value::as_str).unwrap_or_default().to_string();
         let mut user = None;
         if let Some(token) = mfa_token {
@@ -408,14 +402,12 @@ impl<S: SessionStorage> Client<S> {
     /// Texts a code to the signed-in user's two-factor phone (to remove the factor, or for
     /// [`Client::step_up`]).
     pub async fn send_sms_mfa_code(&self) -> Result<CodeSentResult, Error> {
-        let (url, headers, body) = self.mfa_request("/v1/client/mfa/sms/send", json!({}), None).await?;
-        post_json(&self.http, &url, &headers, &body).await
+        self.mfa_post("/v1/client/mfa/sms/send", json!({}), None).await
     }
 
     /// Turns SMS two-factor off for the signed-in user; needs a current code.
     pub async fn remove_sms_mfa(&self, code: &str) -> Result<(), Error> {
-        let (url, headers, body) = self.mfa_request("/v1/client/mfa/sms/remove", json!({ "code": code }), None).await?;
-        call_no_content(&self.http, Method::POST, &url, &headers, Some(&body)).await
+        self.mfa_post_no_content("/v1/client/mfa/sms/remove", json!({ "code": code }), None).await
     }
 
     // ---- passkeys ----

@@ -6,6 +6,14 @@ All notable changes to this project are documented in this file.
 
 Pre-release. This release brings the JavaScript SDK's 0.10 contract to Rust.
 
+- Calls after sign-in go to the account's region: refresh, sign-out, profile, two-factor
+  setup, step-up, passkeys and SMS go to the host of the region the account lives in (the
+  user's `region`, else the token's `rgn`, else the `usr_<region>_` id), whichever host the
+  sign-in went to. Before, a stored session could keep the entry host (EU) for an account in
+  TR and those calls were refused (`401 invalid_token`; a refused refresh signed out). A
+  `409 wrong_region` on such a call is followed once and its host remembered. New
+  `account_host()`: that host, for your own calls with the access token.
+
 ### Added
 
 - Token verification picks the key by the token's `kid` and checks the key's own algorithm.

@@ -2,7 +2,7 @@
 //! publishable key.
 
 use crate::error::Error;
-use crate::transport::{get_json, patch_json, post_json, post_json_no_content};
+use crate::transport::{call_json, call_no_content, get_json, post_json, post_json_no_content};
 use crate::types::{
     AppConfig, Availability, CodeSentResult, GoogleRedirect, IpCheck, MfaStatus, Session, SignInResponse, SignInResult,
     TokenPair, TotpEnabled, TotpSetup, User,
@@ -95,10 +95,14 @@ pub struct AuthState {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct StoredSession {
-    /// Host of the user's region: refresh, sign-out and profile calls go there. Missing in
-    /// sessions stored by older versions; derived from `user.region` then.
+    /// A host a region named for this account with `409 wrong_region` (`host_region` is set
+    /// then). Without `host_region` it is the host the sign-in went to, kept by older versions
+    /// and not used: calls after sign-in go to the host of the account's region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host: Option<String>,
+    /// The region that named `host` with `409 wrong_region` (`"?"` when it named none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_region: Option<String>,
     user: User,
     access_token: String,
     refresh_token: String,
@@ -107,6 +111,31 @@ struct StoredSession {
     /// versions before 0.10.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
+}
+
+/// The region the signed-in account lives in: the user's `region`, else the `rgn` claim of the
+/// access token, else the region in the user id (`usr_tr_…`). `None` when none names one.
+fn account_region(s: &StoredSession) -> Option<String> {
+    let region = s.user.region.trim();
+    if !region.is_empty() {
+        return Some(region.to_ascii_uppercase());
+    }
+    if let Some(rgn) = rgn_of_token(&s.access_token) {
+        return Some(rgn);
+    }
+    let rest = s.user.id.strip_prefix("usr_")?;
+    let (r, _) = rest.split_once('_')?;
+    (r.len() == 2 && r.bytes().all(|b| b.is_ascii_lowercase())).then(|| r.to_ascii_uppercase())
+}
+
+/// The `rgn` claim of a JWT (read, not verified); `None` when it has none.
+fn rgn_of_token(token: &str) -> Option<String> {
+    use base64::Engine as _;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let rgn = claims.get("rgn")?.as_str()?.trim();
+    (!rgn.is_empty()).then(|| rgn.to_ascii_uppercase())
 }
 
 fn now_unix_ms() -> i64 {
@@ -337,15 +366,18 @@ impl<S: SessionStorage> Client<S> {
     }
 
     async fn save(&self, user: User, token: TokenPair, host: Option<String>) -> Result<(), Error> {
-        let (previous_host, previous_session_id) = match self.session.lock().await.as_ref() {
-            Some(s) => (s.host.clone(), s.session_id.clone()),
-            None => (None, None),
+        let (previous_host, previous_session_id, previous_host_region) = match self.session.lock().await.as_ref() {
+            Some(s) => (s.host.clone(), s.session_id.clone(), s.host_region.clone()),
+            None => (None, None, None),
         };
+        // A new sign-in (host given) drops a host learned from wrong_region.
+        let host_region = if host.is_some() { None } else { previous_host_region };
         let host = host.or(previous_host);
         let session_id = Some(token.session_id.clone()).filter(|s| !s.is_empty()).or(previous_session_id);
         let stored = StoredSession {
             session_id,
             host,
+            host_region,
             user: user.clone(),
             access_token: token.access_token.clone(),
             refresh_token: token.refresh_token,
@@ -464,13 +496,104 @@ impl<S: SessionStorage> Client<S> {
         }
     }
 
-    /// Host of the signed-in user's region (the entry host when signed out).
+    /// Host of the region the signed-in account lives in: every call after sign-in (refresh,
+    /// sign-out, profile, password, sessions, MFA, step-up, passkeys, SMS) goes there, whichever
+    /// host the sign-in went to. A host learned from `409 wrong_region` wins. The entry host
+    /// when signed out.
     async fn session_host(&self) -> String {
-        let s = self.session.lock().await.as_ref().map(|s| (s.host.clone(), s.user.region.clone()));
-        match s {
-            Some((Some(host), _)) => host,
-            Some((None, region)) => self.host_of(&region).await,
-            None => self.base_url.clone(),
+        self.ensure_loaded().await;
+        let s = self.session.lock().await.clone();
+        let Some(s) = s else { return self.base_url.clone() };
+        if let (Some(host), Some(_)) = (&s.host, &s.host_region) {
+            return host.clone();
+        }
+        match account_region(&s) {
+            // The key's region maps to `base_url` through the overrides when it was given.
+            Some(region) => self.host_of(&region).await,
+            None => s.host.unwrap_or_else(|| self.base_url.clone()),
+        }
+    }
+
+    /// The host of the region the signed-in user's account lives in (the entry host when
+    /// signed out). For your own calls to the end-user API with [`Client::get_token`].
+    pub async fn account_host(&self) -> String {
+        self.session_host().await
+    }
+
+    /// Headers of a call after sign-in: the publishable key, and the access token if given.
+    fn account_headers(&self, token: Option<&str>) -> Vec<(&'static str, String)> {
+        let mut headers = vec![("X-Fox-Publishable-Key", self.key.clone())];
+        if let Some(t) = token {
+            headers.push(("Authorization", format!("Bearer {t}")));
+        }
+        headers
+    }
+
+    /// For a `409 wrong_region` answer to a call after sign-in: stores the host it names with
+    /// the session and returns it; `None` for any other error.
+    async fn learn_account_host(&self, err: &Error) -> Result<Option<String>, Error> {
+        if err.code != "wrong_region" {
+            return Ok(None);
+        }
+        let Some(host) = err.details_str("host").filter(|h| !h.is_empty()) else { return Ok(None) };
+        let region = err.details_str("region").unwrap_or_default().trim().to_ascii_uppercase();
+        let next = self.override_or(Some(&region).filter(|r| !r.is_empty()).map(String::as_str), host);
+        let raw = {
+            let mut session = self.session.lock().await;
+            match session.as_mut() {
+                Some(s) => {
+                    s.host = Some(next.clone());
+                    s.host_region = Some(if region.is_empty() { "?".to_string() } else { region });
+                    Some(
+                        serde_json::to_string(&*s)
+                            .map_err(|e| Error::local("storage_error", format!("could not encode session: {e}")))?,
+                    )
+                }
+                None => None,
+            }
+        };
+        if let Some(raw) = raw {
+            self.storage.set(&self.storage_key, &raw).await?;
+        }
+        Ok(Some(next))
+    }
+
+    /// A call after sign-in at the account's host; follows one `409 wrong_region` and remembers
+    /// the host it names.
+    async fn at_account_host<T: serde::de::DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        token: Option<&str>,
+    ) -> Result<T, Error> {
+        let headers = self.account_headers(token);
+        let host = self.session_host().await;
+        match call_json(&self.http, method.clone(), &format!("{host}{path}"), &headers, body).await {
+            Ok(v) => Ok(v),
+            Err(e) => match self.learn_account_host(&e).await? {
+                Some(next) => call_json(&self.http, method, &format!("{next}{path}"), &headers, body).await,
+                None => Err(e),
+            },
+        }
+    }
+
+    /// [`Client::at_account_host`] for an answer without a body.
+    async fn at_account_host_no_content(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        token: Option<&str>,
+    ) -> Result<(), Error> {
+        let headers = self.account_headers(token);
+        let host = self.session_host().await;
+        match call_no_content(&self.http, method.clone(), &format!("{host}{path}"), &headers, body).await {
+            Ok(v) => Ok(v),
+            Err(e) => match self.learn_account_host(&e).await? {
+                Some(next) => call_no_content(&self.http, method, &format!("{next}{path}"), &headers, body).await,
+                None => Err(e),
+            },
         }
     }
 
@@ -580,12 +703,7 @@ impl<S: SessionStorage> Client<S> {
     /// `signed_out` (status 401) when nobody is signed in.
     pub async fn get_profile(&self) -> Result<User, Error> {
         let token = self.get_token().await?.ok_or_else(signed_out)?;
-        let user: User = get_json(
-            &self.http,
-            &format!("{}/v1/client/profile", self.session_host().await),
-            &[("Authorization", format!("Bearer {token}"))],
-        )
-        .await?;
+        let user: User = self.at_account_host(reqwest::Method::GET, "/v1/client/profile", None, Some(&token)).await?;
         self.update_stored_user(user.clone()).await?;
         Ok(user)
     }
@@ -614,13 +732,8 @@ impl<S: SessionStorage> Client<S> {
         if let Some(profile) = input.profile {
             body["profile"] = json!(profile);
         }
-        let user: User = patch_json(
-            &self.http,
-            &format!("{}/v1/client/profile", self.session_host().await),
-            &[("Authorization", format!("Bearer {token}"))],
-            &body,
-        )
-        .await?;
+        let user: User =
+            self.at_account_host(reqwest::Method::PATCH, "/v1/client/profile", Some(&body), Some(&token)).await?;
         self.update_stored_user(user.clone()).await?;
         Ok(user)
     }
@@ -820,8 +933,7 @@ impl<S: SessionStorage> Client<S> {
     /// [`SignInResult::MfaSetupRequired`] during a sign-in in an application that requires 2FA.
     /// Not active until [`Client::enable_totp`].
     pub async fn setup_totp(&self, mfa_token: Option<&str>) -> Result<TotpSetup, Error> {
-        let (url, headers, body) = self.mfa_request("/v1/client/mfa/totp/setup", json!({}), mfa_token).await?;
-        post_json(&self.http, &url, &headers, &body).await
+        self.mfa_post("/v1/client/mfa/totp/setup", json!({}), mfa_token).await
     }
 
     /// Turns 2FA on with the first code from the authenticator app. Returns the one-time
@@ -829,9 +941,7 @@ impl<S: SessionStorage> Client<S> {
     /// `mfa_token` the waiting sign-in finishes too: the session is stored and `user` is the
     /// signed-in user.
     pub async fn enable_totp(&self, code: &str, mfa_token: Option<&str>) -> Result<TotpEnabled, Error> {
-        let (url, headers, body) =
-            self.mfa_request("/v1/client/mfa/totp/enable", json!({ "code": code }), mfa_token).await?;
-        let r: serde_json::Value = post_json(&self.http, &url, &headers, &body).await?;
+        let r: serde_json::Value = self.mfa_post("/v1/client/mfa/totp/enable", json!({ "code": code }), mfa_token).await?;
         let recovery_codes = r
             .get("recovery_codes")
             .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
@@ -852,26 +962,40 @@ impl<S: SessionStorage> Client<S> {
     /// Turns 2FA off for the signed-in user; needs a current code (or a recovery code). Fails
     /// with `signed_out` (401) when nobody is signed in.
     pub async fn disable_totp(&self, code: &str) -> Result<(), Error> {
-        let (url, headers, body) = self.mfa_request("/v1/client/mfa/totp/disable", json!({ "code": code }), None).await?;
-        post_json_no_content(&self.http, &url, &headers, &body).await
+        self.mfa_post_no_content("/v1/client/mfa/totp/disable", json!({ "code": code }), None).await
     }
 
-    /// A 2FA request: with the access token at the session's region, or (during a sign-in) with
+    /// A 2FA call: with the access token at the account's region, or (during a sign-in) with
     /// `mfa_token` in the body, at the host that issued it.
-    async fn mfa_request(
+    async fn mfa_post<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         mut body: serde_json::Value,
         mfa_token: Option<&str>,
-    ) -> Result<(String, Vec<(&'static str, String)>, serde_json::Value), Error> {
+    ) -> Result<T, Error> {
         if let Some(token) = mfa_token {
             body["mfa_token"] = json!(token);
             let host = self.mfa_hosts.lock().await.get(token).cloned().unwrap_or_else(|| self.base_url.clone());
-            return Ok((format!("{host}{path}"), self.post_headers().to_vec(), body));
+            return post_json(&self.http, &format!("{host}{path}"), &self.post_headers(), &body).await;
         }
         let token = self.get_token().await?.ok_or_else(signed_out)?;
-        let headers = vec![("X-Fox-Publishable-Key", self.key.clone()), ("Authorization", format!("Bearer {token}"))];
-        Ok((format!("{}{path}", self.session_host().await), headers, body))
+        self.at_account_host(reqwest::Method::POST, path, Some(&body), Some(&token)).await
+    }
+
+    /// [`Client::mfa_post`] for an answer without a body.
+    async fn mfa_post_no_content(
+        &self,
+        path: &str,
+        mut body: serde_json::Value,
+        mfa_token: Option<&str>,
+    ) -> Result<(), Error> {
+        if let Some(token) = mfa_token {
+            body["mfa_token"] = json!(token);
+            let host = self.mfa_hosts.lock().await.get(token).cloned().unwrap_or_else(|| self.base_url.clone());
+            return post_json_no_content(&self.http, &format!("{host}{path}"), &self.post_headers(), &body).await;
+        }
+        let token = self.get_token().await?.ok_or_else(signed_out)?;
+        self.at_account_host_no_content(reqwest::Method::POST, path, Some(&body), Some(&token)).await
     }
 
     /// SMS sign-in, step 1: sends a 6-digit code to the user with this phone number
@@ -984,14 +1108,14 @@ impl<S: SessionStorage> Client<S> {
             return Ok(Some(current.access_token));
         }
 
-        let host = self.session_host().await;
-        match post_json::<_, TokenPair>(
-            &self.http,
-            &format!("{host}/v1/client/token"),
-            &self.post_headers(),
-            &json!({ "refresh_token": current.refresh_token }),
-        )
-        .await
+        match self
+            .at_account_host::<TokenPair>(
+                reqwest::Method::POST,
+                "/v1/client/token",
+                Some(&json!({ "refresh_token": current.refresh_token })),
+                None,
+            )
+            .await
         {
             Ok(token) => {
                 let access_token = token.access_token.clone();
