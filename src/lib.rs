@@ -25,7 +25,7 @@ mod admin;
 pub use error::Error;
 pub use types::{
     AppConfig, Availability, CodeSentResult, CountryRestriction, CustomField, FieldRule, GoogleRedirect, InvitationApplication,
-    InvitationInfo, InvitationPassword, IpCheck, Passkey, PasskeyChallenge, PasskeySettings, PasswordResetSettings, Pkce,
+    InvitationInfo, InvitationPassword, IpCheck, LabelValue, Labels, Passkey, PasskeyChallenge, PasskeySettings, PasswordResetSettings, Pkce,
     ProviderState, Providers, Regions, Session, SignInMethods, SignInResult, SignUpSettings, SmsMfaEnabled, StepUpResult,
     TokenPair, TotpEnabled, TotpSetup, User, UserFields,
 };

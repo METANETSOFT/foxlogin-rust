@@ -1,6 +1,110 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The value of one label: a string, or a list of strings (a label group with
+/// `selection: multiple` holds a list). On the wire it is a JSON string or a JSON array of
+/// strings.
+///
+/// ```
+/// use foxlogin::{LabelValue, Labels};
+///
+/// let mut labels = Labels::new();
+/// labels.insert("store".into(), "kadikoy".into());
+/// labels.insert("roles".into(), vec!["owner", "staff"].into());
+/// assert_eq!(labels["store"].as_str(), Some("kadikoy"));
+/// assert_eq!(labels["roles"].values(), ["owner", "staff"]);
+/// assert!(labels["roles"].contains("staff"));
+/// assert_eq!(labels["store"], "kadikoy");
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LabelValue {
+    /// One value.
+    One(String),
+    /// A list of values; it may be empty.
+    Many(Vec<String>),
+}
+
+/// Labels of a user or an invitation, by label key.
+pub type Labels = BTreeMap<String, LabelValue>;
+
+impl LabelValue {
+    /// The value when it is a single string; `None` for a list.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::One(s) => Some(s),
+            Self::Many(_) => None,
+        }
+    }
+
+    /// Every value: one element for a string, the elements of a list.
+    pub fn values(&self) -> &[String] {
+        match self {
+            Self::One(s) => std::slice::from_ref(s),
+            Self::Many(v) => v,
+        }
+    }
+
+    /// Whether the label is `value` or its list has `value`.
+    pub fn contains(&self, value: &str) -> bool {
+        self.values().iter().any(|v| v == value)
+    }
+
+    /// Whether the label is a list.
+    pub fn is_list(&self) -> bool {
+        matches!(self, Self::Many(_))
+    }
+}
+
+impl From<String> for LabelValue {
+    fn from(value: String) -> Self {
+        Self::One(value)
+    }
+}
+
+impl From<&str> for LabelValue {
+    fn from(value: &str) -> Self {
+        Self::One(value.to_string())
+    }
+}
+
+impl From<Vec<String>> for LabelValue {
+    fn from(values: Vec<String>) -> Self {
+        Self::Many(values)
+    }
+}
+
+impl From<Vec<&str>> for LabelValue {
+    fn from(values: Vec<&str>) -> Self {
+        Self::Many(values.into_iter().map(str::to_string).collect())
+    }
+}
+
+impl<const N: usize> From<[&str; N]> for LabelValue {
+    fn from(values: [&str; N]) -> Self {
+        Self::Many(values.iter().map(|v| v.to_string()).collect())
+    }
+}
+
+/// A label equals a string when it is that single string (a list never does).
+impl PartialEq<str> for LabelValue {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == Some(other)
+    }
+}
+
+impl PartialEq<&str> for LabelValue {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == Some(*other)
+    }
+}
+
+impl PartialEq<String> for LabelValue {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == Some(other.as_str())
+    }
+}
+
 /// A Fox Login end user, as returned by the client and admin APIs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
@@ -12,7 +116,8 @@ pub struct User {
     pub country: String,
     pub status: String,
     #[serde(default)]
-    pub labels: BTreeMap<String, String>,
+    /// Each value is a string or a list of strings.
+    pub labels: Labels,
     pub created_at: String,
     pub last_sign_in_at: Option<String>,
     /// Values of the application's user fields (username, phone, custom fields...).
@@ -276,7 +381,8 @@ pub struct InvitationInfo {
     #[serde(default)]
     pub inviter_name: Option<String>,
     #[serde(default)]
-    pub labels: BTreeMap<String, String>,
+    /// Each value is a string or a list of strings.
+    pub labels: Labels,
     #[serde(default)]
     pub redirect_url: Option<String>,
     #[serde(default)]

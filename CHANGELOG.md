@@ -47,6 +47,16 @@ Pre-release. This release brings the JavaScript SDK's 0.10 contract to Rust.
 - The stored session keeps the session id (for `hosted_sign_out_url`).
 - `rust-version` is now 1.87 (was 1.85; needed by `ml-dsa`). New dependencies: `ml-dsa` (feature
   `server`), `base64`, `sha2`, `getrandom`.
+### Changed (breaking)
+
+- **Labels are a string or a list of strings.** New `LabelValue` (`One(String)` /
+  `Many(Vec<String>)`) and `Labels` (`BTreeMap<String, LabelValue>`). `User.labels`,
+  `InvitationInfo.labels`, `UserInvitation.labels`, `CreateUserInput.labels`,
+  `CreateInvitationInput.labels` and `BulkInvitationsInput.labels` are `Labels`;
+  `SessionClaims.labels` is `HashMap<String, LabelValue>`. Before, a user, invitation or token
+  with a list-valued label (a label group with `selection: multiple`) failed to decode.
+  Migration: `labels.insert(k, "v".into())` to write, `labels[k].as_str()` /
+  `.values()` / `.contains("v")` to read; `labels[k] == "v"` still compiles.
 
 ## [0.9.0] - 2026-12-04
 

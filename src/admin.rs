@@ -4,7 +4,7 @@
 
 use crate::error::Error;
 use crate::transport::{call_json, call_no_content, get_json, post_json};
-use crate::types::{CountryRestriction, Passkey, User};
+use crate::types::{CountryRestriction, Labels, Passkey, User};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -329,7 +329,7 @@ pub struct CreateUserInput {
     pub email: String,
     pub country: String,
     pub name: Option<String>,
-    pub labels: BTreeMap<String, String>,
+    pub labels: Labels,
     pub password: Option<String>,
     pub email_verified: bool,
 }
@@ -361,7 +361,7 @@ pub struct UserInvitation {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
-    pub labels: BTreeMap<String, String>,
+    pub labels: Labels,
     #[serde(default)]
     pub profile: Option<BTreeMap<String, serde_json::Value>>,
     #[serde(default)]
@@ -396,7 +396,7 @@ pub struct CreateInvitationInput {
     pub country: String,
     pub name: Option<String>,
     pub profile: Option<BTreeMap<String, serde_json::Value>>,
-    pub labels: Option<BTreeMap<String, String>>,
+    pub labels: Option<Labels>,
     /// The page of yours the invitation link opens; it gets the `fit_…` token.
     pub redirect_url: Option<String>,
     pub expires_in_days: Option<u32>,
@@ -408,7 +408,7 @@ pub struct CreateInvitationInput {
 pub struct BulkInvitationsInput {
     pub emails: Vec<String>,
     pub country: String,
-    pub labels: Option<BTreeMap<String, String>>,
+    pub labels: Option<Labels>,
     pub redirect_url: Option<String>,
     pub expires_in_days: Option<u32>,
     pub inviter_name: Option<String>,

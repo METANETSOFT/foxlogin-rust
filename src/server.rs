@@ -1,6 +1,7 @@
 //! Server-side token verification, backed by Fox Login's JSON Web Key Set.
 
 use crate::error::Error;
+use crate::types::LabelValue;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
@@ -33,7 +34,8 @@ pub struct SessionClaims {
     pub app: String,
     pub sid: String,
     #[serde(default)]
-    pub labels: HashMap<String, String>,
+    /// Each value is a string or a list of strings.
+    pub labels: HashMap<String, LabelValue>,
     pub iat: i64,
     pub exp: i64,
     /// How the user authenticated in this session: `"pwd"`, `"otp"`, `"sms"`, `"google"`,
