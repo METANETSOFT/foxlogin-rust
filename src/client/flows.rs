@@ -4,14 +4,12 @@
 
 use super::{invalid_phone, signed_out, Client, SessionStorage, SignUpResult, StoredSession};
 use crate::error::Error;
-use crate::transport::{call_json, post_json};
 use crate::types::{
     CodeSentResult, InvitationInfo, Passkey, PasskeyChallenge, Pkce, Session, SignInResult, SmsMfaEnabled, StepUpResult, User,
 };
 use crate::validate::{is_valid_email, normalize_phone};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use reqwest::Method;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -138,7 +136,7 @@ impl<S: SessionStorage> Client<S> {
     async fn host_of_token(&self, token: &str, prefix: &str) -> String {
         match region_of_token(token, prefix) {
             Some(region) => self.host_of(region).await,
-            None => self.base_url.clone(),
+            None => self.entry_host().await,
         }
     }
 
@@ -152,12 +150,12 @@ impl<S: SessionStorage> Client<S> {
     }
 
     /// Posts, following one `wrong_region` answer. Returns the answer and the host that gave it.
-    async fn post_following_region<T: serde::de::DeserializeOwned>(&self, host: String, path: &str, body: &Value) -> Result<(T, String), Error> {
-        match post_json(&self.http, &format!("{host}{path}"), &self.post_headers(), body).await {
+    async fn post_following_region<T: serde::de::DeserializeOwned>(&self, host: String, name: &str, body: &Value) -> Result<(T, String), Error> {
+        match self.send(&host, name, &[], Some(body)).await {
             Ok(v) => Ok((v, host)),
             Err(e) => match self.wrong_region_host(&e) {
                 Some(next) => {
-                    let v = post_json(&self.http, &format!("{next}{path}"), &self.post_headers(), body).await?;
+                    let v = self.send(&next, name, &[], Some(body)).await?;
                     Ok((v, next))
                 }
                 None => Err(e),
@@ -167,18 +165,23 @@ impl<S: SessionStorage> Client<S> {
 
     /// A call for the signed-in user, at the region the account lives in (follows one
     /// `wrong_region` answer).
-    async fn authed<T: serde::de::DeserializeOwned>(&self, method: Method, path: &str, body: Option<&Value>) -> Result<T, Error> {
+    async fn authed<T: serde::de::DeserializeOwned>(&self, name: &str, params: &[(&str, &str)], body: Option<&Value>) -> Result<T, Error> {
         let token = self.get_token().await?.ok_or_else(signed_out)?;
-        self.at_account_host(method, path, body, Some(&token)).await
+        self.at_account_host(name, params, body, Some(&token)).await
     }
 
-    async fn authed_no_content(&self, method: Method, path: &str, body: Option<&Value>) -> Result<(), Error> {
+    async fn authed_no_content(&self, name: &str, params: &[(&str, &str)], body: Option<&Value>) -> Result<(), Error> {
         let token = self.get_token().await?.ok_or_else(signed_out)?;
-        self.at_account_host_no_content(method, path, body, Some(&token)).await
+        self.at_account_host_no_content(name, params, body, Some(&token)).await
     }
 
-    async fn mfa_host(&self, mfa_token: &str) -> String {
-        self.mfa_hosts.lock().await.get(mfa_token).cloned().unwrap_or_else(|| self.base_url.clone())
+    /// The host that issued an MFA token, else the entry host.
+    pub(super) async fn mfa_host(&self, mfa_token: &str) -> String {
+        let known = self.mfa_hosts.lock().await.get(mfa_token).cloned();
+        match known {
+            Some(host) => host,
+            None => self.entry_host().await,
+        }
     }
 
     // ---- sign-up in steps ----
@@ -193,9 +196,9 @@ impl<S: SessionStorage> Client<S> {
             err.details.insert("field".into(), json!("email"));
             return Err(err);
         }
-        let first = self.host_of(&self.region_for_country(country).await).await;
+        let first = self.host_for_new_account(&self.region_for_country(country).await).await;
         let (_, host): (Value, String) =
-            self.post_following_region(first, "/v1/client/sign_up/start", &json!({ "email": email, "country": country })).await?;
+            self.post_following_region(first, op!("client.sign_up.start"), &json!({ "email": email, "country": country })).await?;
         self.email_hosts.lock().await.insert(email.trim().to_lowercase(), host);
         Ok(SignUpResult { status: "verification_sent".into() })
     }
@@ -204,7 +207,7 @@ impl<S: SessionStorage> Client<S> {
     /// [`Client::complete_sign_up`].
     pub async fn check_sign_up_code(&self, email: &str, code: &str) -> Result<CodeSentResult, Error> {
         let host = self.host_for_email(email).await?;
-        post_json(&self.http, &format!("{host}/v1/client/sign_up/code"), &self.post_headers(), &json!({ "email": email, "code": code }))
+        self.send(&host, op!("client.sign_up.code"), &[], Some(&json!({ "email": email, "code": code })))
             .await
     }
 
@@ -219,7 +222,7 @@ impl<S: SessionStorage> Client<S> {
         if let Some(profile) = input.profile {
             body["profile"] = json!(profile);
         }
-        self.complete_sign_in("/v1/client/sign_up/complete", body, host).await
+        self.complete_sign_in(op!("client.sign_up.complete"), body, host).await
     }
 
     // ---- password reset by link ----
@@ -228,7 +231,7 @@ impl<S: SessionStorage> Client<S> {
     /// `{status: "valid"}`. It is sent to the region the token names.
     pub async fn check_password_reset_link(&self, token: &str) -> Result<CodeSentResult, Error> {
         let host = self.host_of_token(token, "prt").await;
-        post_json(&self.http, &format!("{host}/v1/client/password_reset/link/check"), &self.post_headers(), &json!({ "token": token }))
+        self.send(&host, op!("client.password_reset.link.check"), &[], Some(&json!({ "token": token })))
             .await
     }
 
@@ -236,7 +239,7 @@ impl<S: SessionStorage> Client<S> {
     /// in.
     pub async fn confirm_password_reset_link(&self, token: &str, password: &str) -> Result<SignInResult, Error> {
         let host = self.host_of_token(token, "prt").await;
-        self.complete_sign_in("/v1/client/password_reset/link/confirm", json!({ "token": token, "password": password }), host)
+        self.complete_sign_in(op!("client.password_reset.link.confirm"), json!({ "token": token, "password": password }), host)
             .await
     }
 
@@ -251,7 +254,7 @@ impl<S: SessionStorage> Client<S> {
             StepUpInput::Password(p) => json!({ "password": p }),
             StepUpInput::Code(c) => json!({ "code": c }),
         };
-        let r: Value = self.authed(Method::POST, "/v1/client/step_up", Some(&body)).await?;
+        let r: Value = self.authed(op!("client.step_up"), &[], Some(&body)).await?;
         let access_token = r.get("access_token").and_then(Value::as_str).unwrap_or_default().to_string();
         let expires_in = r.get("expires_in").and_then(Value::as_i64).unwrap_or_default();
         let session_id = r.get("session_id").and_then(Value::as_str).map(str::to_string);
@@ -290,7 +293,7 @@ impl<S: SessionStorage> Client<S> {
     /// country, the fields to fill in and whether a password is needed.
     pub async fn lookup_invitation(&self, token: &str) -> Result<InvitationInfo, Error> {
         let host = self.host_of_token(token, "fit").await;
-        let (info, _) = self.post_following_region(host, "/v1/client/invitations/lookup", &json!({ "token": token })).await?;
+        let (info, _) = self.post_following_region(host, op!("client.invitations.lookup"), &json!({ "token": token })).await?;
         Ok(info)
     }
 
@@ -308,9 +311,9 @@ impl<S: SessionStorage> Client<S> {
             body["profile"] = json!(profile);
         }
         let host = self.host_of_token(&input.token, "fit").await;
-        match self.complete_sign_in("/v1/client/invitations/accept", body.clone(), host).await {
+        match self.complete_sign_in(op!("client.invitations.accept"), body.clone(), host).await {
             Err(e) => match self.wrong_region_host(&e) {
-                Some(next) => self.complete_sign_in("/v1/client/invitations/accept", body, next).await,
+                Some(next) => self.complete_sign_in(op!("client.invitations.accept"), body, next).await,
                 None => Err(e),
             },
             ok => ok,
@@ -335,7 +338,8 @@ impl<S: SessionStorage> Client<S> {
         if let Some(country) = input.country.as_deref().filter(|c| !c.is_empty()) {
             query.push(("country", country));
         }
-        Ok(build_url(&format!("{}/v1/oauth/{}/start", self.base_url, input.provider), &query))
+        let path = self.path_now(op!("oauth.start"), &[("provider", &input.provider)])?;
+        Ok(build_url(&format!("{}{path}", self.host_now(None)), &query))
     }
 
     /// Emails a sign-in link. `redirect_uri` is the page of yours the link returns to (one of
@@ -343,12 +347,7 @@ impl<S: SessionStorage> Client<S> {
     /// [`Client::handle_redirect`] signs in there. Always resolves to `{status: "link_sent"}`.
     pub async fn send_magic_link(&self, email: &str, redirect_uri: &str) -> Result<CodeSentResult, Error> {
         let host = self.host_for_email(email).await?;
-        post_json(
-            &self.http,
-            &format!("{host}/v1/client/sign_in/magic_link"),
-            &self.post_headers(),
-            &json!({ "email": email, "redirect_uri": redirect_uri }),
-        )
+        self.send(&host, op!("client.sign_in.magic_link"), &[], Some(&json!({ "email": email, "redirect_uri": redirect_uri })))
         .await
     }
 
@@ -358,9 +357,9 @@ impl<S: SessionStorage> Client<S> {
     pub async fn sign_in_with_magic_link(&self, token: &str, region: Option<&str>) -> Result<SignInResult, Error> {
         let host = match region.filter(|r| !r.trim().is_empty()) {
             Some(r) => self.host_of(r).await,
-            None => self.base_url.clone(),
+            None => self.entry_host().await,
         };
-        self.complete_sign_in("/v1/client/sign_in/magic_link/verify", json!({ "token": token }), host).await
+        self.complete_sign_in(op!("client.sign_in.magic_link.verify"), json!({ "token": token }), host).await
     }
 
     // ---- SMS as a second factor ----
@@ -369,7 +368,7 @@ impl<S: SessionStorage> Client<S> {
     /// in `factors`. Then call [`Client::verify_mfa_with_factor`] with `"sms"`.
     pub async fn send_mfa_sms_code(&self, mfa_token: &str) -> Result<CodeSentResult, Error> {
         let host = self.mfa_host(mfa_token).await;
-        post_json(&self.http, &format!("{host}/v1/client/sign_in/mfa/sms"), &self.post_headers(), &json!({ "mfa_token": mfa_token }))
+        self.send(&host, op!("client.sign_in.mfa.sms"), &[], Some(&json!({ "mfa_token": mfa_token })))
             .await
     }
 
@@ -378,19 +377,22 @@ impl<S: SessionStorage> Client<S> {
     /// `invalid_field` (status 0) before anything is sent.
     pub async fn setup_sms_mfa(&self, phone: &str, mfa_token: Option<&str>) -> Result<CodeSentResult, Error> {
         let phone = normalize_phone(phone).ok_or_else(invalid_phone)?;
-        self.mfa_post("/v1/client/mfa/sms/setup", json!({ "phone": phone }), mfa_token).await
+        self.mfa_post(op!("client.mfa.sms.setup"), json!({ "phone": phone }), mfa_token).await
     }
 
     /// Turns SMS two-factor on with the texted code. With `mfa_token` the waiting sign-in
     /// finishes too: the session is stored and `user` is set.
     pub async fn enable_sms_mfa(&self, code: &str, mfa_token: Option<&str>) -> Result<SmsMfaEnabled, Error> {
-        let r: Value = self.mfa_post("/v1/client/mfa/sms/enable", json!({ "code": code }), mfa_token).await?;
+        let r: Value = self.mfa_post(op!("client.mfa.sms.enable"), json!({ "code": code }), mfa_token).await?;
         let phone = r.get("phone").and_then(Value::as_str).unwrap_or_default().to_string();
         let mut user = None;
         if let Some(token) = mfa_token {
             if r.get("access_token").is_some() && r.get("user").is_some() {
                 if let Ok(session) = serde_json::from_value::<Session>(r) {
-                    let host = self.mfa_hosts.lock().await.remove(token).unwrap_or_else(|| self.base_url.clone());
+                    let host = match self.mfa_hosts.lock().await.remove(token) {
+                        Some(h) => h,
+                        None => self.entry_host().await,
+                    };
                     self.save(session.user.clone(), session.token, Some(host)).await?;
                     user = Some(session.user);
                 }
@@ -402,12 +404,12 @@ impl<S: SessionStorage> Client<S> {
     /// Texts a code to the signed-in user's two-factor phone (to remove the factor, or for
     /// [`Client::step_up`]).
     pub async fn send_sms_mfa_code(&self) -> Result<CodeSentResult, Error> {
-        self.mfa_post("/v1/client/mfa/sms/send", json!({}), None).await
+        self.mfa_post(op!("client.mfa.sms.send"), json!({}), None).await
     }
 
     /// Turns SMS two-factor off for the signed-in user; needs a current code.
     pub async fn remove_sms_mfa(&self, code: &str) -> Result<(), Error> {
-        self.mfa_post_no_content("/v1/client/mfa/sms/remove", json!({ "code": code }), None).await
+        self.mfa_post_no_content(op!("client.mfa.sms.remove"), json!({ "code": code }), None).await
     }
 
     // ---- passkeys ----
@@ -418,7 +420,7 @@ impl<S: SessionStorage> Client<S> {
 
     /// Step 1 of the signed-in user adding a passkey: the creation options.
     pub async fn start_passkey_registration(&self) -> Result<PasskeyChallenge, Error> {
-        self.authed(Method::POST, "/v1/client/passkeys/register/start", None).await
+        self.authed(op!("client.passkeys.register.start"), &[], None).await
     }
 
     /// Step 2: the browser's answer. Returns the new passkey.
@@ -427,7 +429,7 @@ impl<S: SessionStorage> Client<S> {
         if let Some(name) = name.filter(|n| !n.is_empty()) {
             body["name"] = json!(name);
         }
-        self.authed(Method::POST, "/v1/client/passkeys/register/finish", Some(&body)).await
+        self.authed(op!("client.passkeys.register.finish"), &[], Some(&body)).await
     }
 
     /// The signed-in user's passkeys.
@@ -437,31 +439,31 @@ impl<S: SessionStorage> Client<S> {
             #[serde(default)]
             data: Vec<Passkey>,
         }
-        let listing: Listing = self.authed(Method::GET, "/v1/client/passkeys", None).await?;
+        let listing: Listing = self.authed(op!("client.passkeys.list"), &[], None).await?;
         Ok(listing.data)
     }
 
     /// Renames one of the signed-in user's passkeys.
     pub async fn rename_passkey(&self, id: &str, name: &str) -> Result<Passkey, Error> {
-        self.authed(Method::PATCH, &format!("/v1/client/passkeys/{}", encode_segment(id)), Some(&json!({ "name": name }))).await
+        self.authed(op!("client.passkeys.update"), &[("passkey_id", id)], Some(&json!({ "name": name }))).await
     }
 
     /// Removes one of the signed-in user's passkeys.
     pub async fn delete_passkey(&self, id: &str) -> Result<(), Error> {
-        self.authed_no_content(Method::DELETE, &format!("/v1/client/passkeys/{}", encode_segment(id)), None).await
+        self.authed_no_content(op!("client.passkeys.delete"), &[("passkey_id", id)], None).await
     }
 
     /// Starts a sign-in with a passkey, with no email typed: the request options.
     pub async fn start_passkey_sign_in(&self) -> Result<PasskeyChallenge, Error> {
-        call_json(&self.http, Method::POST, &format!("{}/v1/client/sign_in/passkey", self.base_url), &self.post_headers(), None).await
+        self.send(&self.entry_host().await, op!("client.sign_in.passkey"), &[], None).await
     }
 
     /// Sends the browser's answer and signs the user in.
     pub async fn finish_passkey_sign_in(&self, passkey_token: &str, credential: Value) -> Result<SignInResult, Error> {
         self.complete_sign_in(
-            "/v1/client/sign_in/passkey/verify",
+            op!("client.sign_in.passkey.verify"),
             json!({ "passkey_token": passkey_token, "credential": credential }),
-            self.base_url.clone(),
+            self.entry_host().await,
         )
         .await
     }
@@ -470,7 +472,7 @@ impl<S: SessionStorage> Client<S> {
     /// [`SignInResult::MfaRequired`] with `"passkey"` in `factors`.
     pub async fn start_passkey_mfa(&self, mfa_token: &str) -> Result<PasskeyChallenge, Error> {
         let host = self.mfa_host(mfa_token).await;
-        post_json(&self.http, &format!("{host}/v1/client/sign_in/mfa/passkey"), &self.post_headers(), &json!({ "mfa_token": mfa_token }))
+        self.send(&host, op!("client.sign_in.mfa.passkey"), &[], Some(&json!({ "mfa_token": mfa_token })))
             .await
     }
 
@@ -478,12 +480,7 @@ impl<S: SessionStorage> Client<S> {
     /// returns the user.
     pub async fn finish_passkey_mfa(&self, mfa_token: &str, passkey_token: &str, credential: Value) -> Result<User, Error> {
         let host = self.mfa_host(mfa_token).await;
-        let session: Session = post_json(
-            &self.http,
-            &format!("{host}/v1/client/sign_in/mfa/passkey/verify"),
-            &self.post_headers(),
-            &json!({ "mfa_token": mfa_token, "passkey_token": passkey_token, "credential": credential }),
-        )
+        let session: Session = self.send(&host, op!("client.sign_in.mfa.passkey.verify"), &[], Some(&json!({ "mfa_token": mfa_token, "passkey_token": passkey_token, "credential": credential })))
         .await?;
         self.mfa_hosts.lock().await.remove(mfa_token);
         self.save(session.user.clone(), session.token, Some(host)).await?;
@@ -514,7 +511,12 @@ impl<S: SessionStorage> Client<S> {
         if let Some(locale) = input.locale.as_deref().filter(|l| !l.is_empty()) {
             query.push(("locale", locale));
         }
-        Ok(build_url(&format!("{}/hosted/{page}", self.base_url), &query))
+        let name = match page {
+            "sign-up" => op!("hosted.sign_up"),
+            "reset-password" => op!("hosted.reset_password"),
+            _ => op!("hosted.sign_in"),
+        };
+        Ok(build_url(&format!("{}{}", self.host_now(None), self.path_now(name, &[])?), &query))
     }
 
     /// Exchanges the code a hosted page returned for a session, at the region in `fox_region`
@@ -522,10 +524,10 @@ impl<S: SessionStorage> Client<S> {
     pub async fn exchange_hosted_code(&self, code: &str, code_verifier: &str, redirect_uri: &str, region: Option<&str>) -> Result<SignInResult, Error> {
         let host = match region.filter(|r| !r.trim().is_empty()) {
             Some(r) => self.host_of(r).await,
-            None => self.base_url.clone(),
+            None => self.entry_host().await,
         };
         self.complete_sign_in(
-            "/v1/client/hosted/token",
+            op!("client.hosted.token"),
             json!({ "code": code, "code_verifier": code_verifier, "redirect_uri": redirect_uri }),
             host,
         )
@@ -562,20 +564,9 @@ impl<S: SessionStorage> Client<S> {
         if let Some(locale) = locale.filter(|l| !l.is_empty()) {
             query.push(("locale", locale));
         }
-        Ok(Some(build_url(&format!("{}/hosted/sign-out", self.session_host().await), &query)))
+        let (_, path) = self.route(op!("hosted.sign_out"), &[]).await?;
+        Ok(Some(build_url(&format!("{}{path}", self.session_host().await), &query)))
     }
-}
-
-/// Percent-encodes a URL path segment.
-fn encode_segment(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
 }
 
 #[cfg(test)]

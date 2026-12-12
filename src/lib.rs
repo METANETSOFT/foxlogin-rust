@@ -7,9 +7,21 @@
 //! - **Admin** (feature `admin`, default on): the management API (applications, users),
 //!   authenticated with a secret key (`sk_live_...`) or an organization API key (`fk_live_...`).
 //!   See [`AdminClient`].
+//! - **Discovery** (always on): every call is sent where the deployment's discovery document
+//!   (`/.well-known/foxlogin-configuration`) says, so regions and paths added after this release
+//!   are reached without an update. See [`DiscoveryDocument`] and `request(…)`.
 //! - **Validators** (always on): [`is_valid_email`], [`normalize_phone`], [`is_valid_phone`] and
 //!   [`is_valid_username`] check input before it is sent.
 
+/// Names an operation of the discovery document (`operationId`). A marker, so a unit test can
+/// check every name the SDK uses against its built-in table.
+macro_rules! op {
+    ($name:literal) => {
+        $name
+    };
+}
+
+mod discovery;
 mod error;
 mod transport;
 mod types;
@@ -22,6 +34,7 @@ mod server;
 #[cfg(feature = "admin")]
 mod admin;
 
+pub use discovery::{DiscoveryDocument, Operation, RegionInfo, RequestOptions, DISCOVERY_PATH};
 pub use error::Error;
 pub use types::{
     AppConfig, Availability, CodeSentResult, CountryRestriction, CustomField, FieldRule, GoogleRedirect, InvitationApplication,

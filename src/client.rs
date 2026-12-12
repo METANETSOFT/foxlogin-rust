@@ -1,8 +1,9 @@
 //! The end-user part of the SDK: sign-up, sign-in and session management, authenticated with a
 //! publishable key.
 
+use crate::discovery::{self, Discovery, DiscoveryDocument, Persisted, RequestOptions, Trust};
 use crate::error::Error;
-use crate::transport::{call_json, call_no_content, get_json, post_json, post_json_no_content};
+use crate::transport::{call_bytes, decode_json, decode_optional, method_of};
 use crate::types::{
     AppConfig, Availability, CodeSentResult, GoogleRedirect, IpCheck, MfaStatus, Session, SignInResponse, SignInResult,
     TokenPair, TotpEnabled, TotpSetup, User,
@@ -11,6 +12,7 @@ use crate::validate::{is_valid_email, normalize_phone};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
@@ -149,6 +151,8 @@ pub struct ClientBuilder<S: SessionStorage = MemoryStorage> {
     publishable_key: String,
     base_url: Option<String>,
     region_hosts: HashMap<String, String>,
+    discovery_url: Option<String>,
+    allowed_hosts: Vec<String>,
     storage: S,
     http_client: Option<reqwest::Client>,
 }
@@ -159,6 +163,8 @@ impl ClientBuilder<MemoryStorage> {
             publishable_key: publishable_key.into(),
             base_url: None,
             region_hosts: HashMap::new(),
+            discovery_url: None,
+            allowed_hosts: Vec::new(),
             storage: MemoryStorage::new(),
             http_client: None,
         }
@@ -181,6 +187,25 @@ impl<S: SessionStorage> ClientBuilder<S> {
         self
     }
 
+    /// Where the discovery document is fetched: a base URL (`/.well-known/foxlogin-configuration`
+    /// is appended) or the full URL of the document. Default: the entry host. Its host is
+    /// trusted (see [`ClientBuilder::allowed_host`]).
+    pub fn discovery_url(mut self, url: impl Into<String>) -> Self {
+        self.discovery_url = Some(url.into());
+        self
+    }
+
+    /// Lets the discovery document name hosts outside `foxlogin.app` (self-hosting, tests):
+    /// `"auth.example.com"` (https, also names under it) or `"http://localhost"` (plain http is
+    /// accepted only for `localhost` and `127.0.0.1`, and only when named with `http://`).
+    /// The hosts of [`ClientBuilder::base_url`], [`ClientBuilder::region_host`] and
+    /// [`ClientBuilder::discovery_url`] are trusted without this. A document naming any other
+    /// host is not used.
+    pub fn allowed_host(mut self, entry: impl Into<String>) -> Self {
+        self.allowed_hosts.push(entry.into());
+        self
+    }
+
     /// Overrides the `reqwest::Client` used for requests.
     pub fn http_client(mut self, http_client: reqwest::Client) -> Self {
         self.http_client = Some(http_client);
@@ -193,6 +218,8 @@ impl<S: SessionStorage> ClientBuilder<S> {
             publishable_key: self.publishable_key,
             base_url: self.base_url,
             region_hosts: self.region_hosts,
+            discovery_url: self.discovery_url,
+            allowed_hosts: self.allowed_hosts,
             storage,
             http_client: self.http_client,
         }
@@ -204,27 +231,47 @@ impl<S: SessionStorage> ClientBuilder<S> {
         let region = region_from_publishable_key(&self.publishable_key)?;
         let entry_region = region.to_ascii_uppercase();
         let mut host_overrides = self.region_hosts;
+        let mut trust = Trust::default();
+        for host in host_overrides.values() {
+            trust.allow(host);
+        }
         let base_url = match self.base_url {
             Some(url) => {
                 let url = url.trim_end_matches('/').to_string();
+                trust.allow(&url);
                 // An explicit entry host is also the host of the key's region, unless that
                 // region has its own override.
-                host_overrides.entry(entry_region).or_insert_with(|| url.clone());
+                host_overrides.entry(entry_region.clone()).or_insert_with(|| url.clone());
                 url
             }
             None => host_overrides.get(&entry_region).cloned().unwrap_or_else(|| format!("https://{region}.auth.foxlogin.app")),
         };
+        if let Some(url) = &self.discovery_url {
+            trust.allow(url);
+        }
+        for entry in &self.allowed_hosts {
+            trust.allow(entry);
+        }
         let storage_key = format!("foxlogin:{}", self.publishable_key);
+        let http = self.http_client.unwrap_or_default();
+        let discovery_url = discovery::document_url(self.discovery_url.as_deref().unwrap_or(&base_url));
+        let discovery_storage_key = format!("foxlogin:discovery:{discovery_url}");
+        let discovery = Discovery::new(discovery_url, http.clone(), trust);
 
         Ok(Client {
             base_url,
+            entry_region,
+            discovery,
+            discovery_storage_key,
+            discovery_loaded: Mutex::new(false),
+            discovery_persisted: Mutex::new(None),
             host_overrides,
             config: Mutex::new(None),
             email_hosts: Mutex::new(HashMap::new()),
             mfa_hosts: Mutex::new(HashMap::new()),
             key: self.publishable_key,
             storage: self.storage,
-            http: self.http_client.unwrap_or_default(),
+            http,
             storage_key,
             session: Mutex::new(None),
             loaded: Mutex::new(false),
@@ -260,6 +307,16 @@ impl<S: SessionStorage> ClientBuilder<S> {
 /// ```
 pub struct Client<S: SessionStorage = MemoryStorage> {
     base_url: String,
+    /// Upper-case region of the publishable key.
+    entry_region: String,
+    /// The deployment's discovery document (hosts and paths).
+    discovery: Discovery,
+    /// Where the discovery document is kept in `storage`.
+    discovery_storage_key: String,
+    /// Whether a stored discovery document was read from `storage`.
+    discovery_loaded: Mutex<bool>,
+    /// Generation of the discovery copy last written to `storage`.
+    discovery_persisted: Mutex<Option<u64>>,
     /// Region (upper case) → host, from [`ClientBuilder::region_host`] / [`ClientBuilder::base_url`].
     host_overrides: HashMap<String, String>,
     /// The application's config once fetched successfully (failures are not cached).
@@ -298,10 +355,154 @@ impl Client<MemoryStorage> {
 }
 
 impl<S: SessionStorage> Client<S> {
-    /// The entry host this client talks to (the region of the publishable key). Calls for a
-    /// user go to the host of that user's region instead.
+    /// The host the client starts from: the built-in host of the publishable key's region, or
+    /// [`ClientBuilder::base_url`]. The discovery document is fetched there; calls before
+    /// sign-in go to the host the document names for the key's region (an explicit base URL
+    /// wins), calls for a user to the host of that user's region.
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// The discovery document in use (fetched now if none is held yet): which hosts exist and
+    /// which host serves which operation. `None` when none could be fetched; the client then
+    /// uses its built-in hosts and paths.
+    pub async fn discovery_document(&self) -> Option<DiscoveryDocument> {
+        self.doc().await.map(|d| (*d).clone())
+    }
+
+    /// Fetches the discovery document now (revalidating the held copy with its `ETag`) and
+    /// returns the document in use afterwards. A failed fetch keeps the held copy.
+    pub async fn refresh_discovery(&self) -> Option<DiscoveryDocument> {
+        self.load_stored_discovery().await;
+        self.discovery.refresh(false).await;
+        self.persist_discovery().await;
+        self.discovery.peek().map(|d| (*d).clone())
+    }
+
+    /// Reads a discovery document kept in `storage` by an earlier run, once.
+    async fn load_stored_discovery(&self) {
+        let mut loaded = self.discovery_loaded.lock().await;
+        if *loaded {
+            return;
+        }
+        *loaded = true;
+        if let Ok(Some(raw)) = self.storage.get(&self.discovery_storage_key).await {
+            if let Ok(stored) = serde_json::from_str::<Persisted>(&raw) {
+                self.discovery.seed(stored);
+            }
+        }
+    }
+
+    /// Writes the discovery copy to `storage` when it changed since the last write. Storage
+    /// errors are ignored: the copy in memory is still used.
+    async fn persist_discovery(&self) {
+        let Some((generation, copy)) = self.discovery.snapshot() else { return };
+        let mut persisted = self.discovery_persisted.lock().await;
+        if *persisted == Some(generation) {
+            return;
+        }
+        if let Ok(raw) = serde_json::to_string(&copy) {
+            if self.storage.set(&self.discovery_storage_key, &raw).await.is_ok() {
+                *persisted = Some(generation);
+            }
+        }
+    }
+
+    /// The discovery document to use for a call (see [`Discovery::current`]).
+    async fn doc(&self) -> Option<Arc<DiscoveryDocument>> {
+        self.load_stored_discovery().await;
+        let doc = self.discovery.current().await;
+        self.persist_discovery().await;
+        doc
+    }
+
+    /// Method and filled-in path of an operation, from the discovery document, else from the
+    /// built-in table.
+    async fn route(&self, name: &str, params: &[(&str, &str)]) -> Result<(reqwest::Method, String), Error> {
+        let doc = self.doc().await;
+        let (op, path) = discovery::resolve(doc.as_deref(), name, params)?;
+        Ok((method_of(&op.method), path))
+    }
+
+    /// Sends an operation to `host` with the publishable key, as a client call before sign-in.
+    async fn send<T: serde::de::DeserializeOwned>(
+        &self,
+        host: &str,
+        name: &str,
+        params: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<T, Error> {
+        let (method, path) = self.route(name, params).await?;
+        let bytes = call_bytes(&self.http, method, &format!("{host}{path}"), &self.post_headers(), body).await?;
+        decode_json(&bytes)
+    }
+
+    /// [`Client::send`] for an answer without a body.
+    async fn send_no_content(
+        &self,
+        host: &str,
+        name: &str,
+        params: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<(), Error> {
+        let (method, path) = self.route(name, params).await?;
+        call_bytes(&self.http, method, &format!("{host}{path}"), &self.post_headers(), body).await.map(|_| ())
+    }
+
+    /// Sends any operation of the discovery document by its `operationId` (`"client.sign_up"`,
+    /// `"client.passkeys.list"`, …), also operations newer than this SDK. Path placeholders
+    /// come from `options.params`, the query from `options.query`. `region` operations go to
+    /// the signed-in account's region with its access token (following one `409 wrong_region`),
+    /// before sign-in to the entry host with the publishable key only. Returns the JSON answer,
+    /// `None` for an empty one (`204`). Errors: `unknown_operation` (in neither the document nor
+    /// the SDK), `operation_not_callable` (a `management`, `hosted` or `callback` operation;
+    /// use [`Client::operation_url`] for `hosted` pages), `invalid_request` (a missing path
+    /// parameter), and every error the server answers.
+    ///
+    /// ```no_run
+    /// # async fn run(client: &foxlogin::Client) -> Result<(), foxlogin::Error> {
+    /// let sessions = client.request("client.sessions.list", foxlogin::RequestOptions::new()).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn request(&self, operation: &str, options: RequestOptions) -> Result<Option<serde_json::Value>, Error> {
+        let doc = self.doc().await;
+        let (op, path) = discovery::resolve(doc.as_deref(), operation, &options.param_refs())?;
+        if op.server != "region" {
+            return Err(discovery::not_callable(operation, &op.server, "the end-user client"));
+        }
+        let method = method_of(&op.method);
+        let token = self.get_token().await?;
+        let bytes = match token {
+            Some(token) => {
+                self.at_account_host_bytes(method, &path, &options.query, options.body.as_ref(), Some(&token)).await?
+            }
+            None => {
+                let url = discovery::with_query(&format!("{}{path}", self.entry_host().await), &options.query)?;
+                call_bytes(&self.http, method, &url, &self.post_headers(), options.body.as_ref()).await?
+            }
+        };
+        decode_optional(&bytes)
+    }
+
+    /// The full URL of an operation, for pages the browser opens (`hosted` operations such as
+    /// `"hosted.sign_in"`) or your own calls: `hosted` and `region` operations at the entry host
+    /// (the signed-in account's region for `region` ones), `management` ones at the Management
+    /// API. Fails with `unknown_operation`, `operation_not_callable` (`callback`) or
+    /// `invalid_request` (a missing path parameter).
+    pub async fn operation_url(&self, operation: &str, options: RequestOptions) -> Result<String, Error> {
+        let doc = self.doc().await;
+        let (op, path) = discovery::resolve(doc.as_deref(), operation, &options.param_refs())?;
+        let host = match op.server.as_str() {
+            "hosted" => self.entry_host().await,
+            "region" => self.session_host().await,
+            "management" => doc
+                .as_ref()
+                .map(|d| d.management_api.clone())
+                .unwrap_or_else(|| discovery::DEFAULT_MANAGEMENT_API.to_string()),
+            other => return Err(discovery::not_callable(operation, other, "the end-user client")),
+        };
+        discovery::with_query(&format!("{host}{path}"), &options.query)
     }
 
     /// The current auth state. Call [`Client::ready`] first after creating the client if the
@@ -404,12 +605,15 @@ impl<S: SessionStorage> Client<S> {
         Ok(())
     }
 
-    /// Host of a region: an override, the application's map, or
+    /// Host of a region: an override, the discovery document, the application's map, or
     /// `https://<region>.auth.foxlogin.app`.
     async fn host_of(&self, region: &str) -> String {
         let r = region.trim().to_ascii_uppercase();
         if let Some(h) = self.host_overrides.get(&r) {
             return h.clone();
+        }
+        if let Some(info) = self.doc().await.and_then(|d| d.regions.get(&r).cloned()) {
+            return info.host;
         }
         if let Ok(cfg) = self.get_app_config().await {
             if let Some(h) = cfg.regions.as_ref().and_then(|g| g.hosts.get(&r)) {
@@ -417,6 +621,57 @@ impl<S: SessionStorage> Client<S> {
             }
         }
         format!("https://{}.auth.foxlogin.app", r.to_ascii_lowercase())
+    }
+
+    /// Host for a NEW sign-in or sign-up in a region: [`Client::host_of`], except that a region
+    /// the discovery document lists with a status other than `active` takes no new sign-ins
+    /// (the entry host instead).
+    async fn host_for_new_account(&self, region: &str) -> String {
+        let r = region.trim().to_ascii_uppercase();
+        if !self.host_overrides.contains_key(&r) {
+            if let Some(info) = self.doc().await.and_then(|d| d.regions.get(&r).cloned()) {
+                if info.status != "active" {
+                    return self.entry_host().await;
+                }
+            }
+        }
+        self.host_of(&r).await
+    }
+
+    /// The host of the publishable key's region, for calls before sign-in: an explicit base
+    /// URL or override, else the host the discovery document names for the region, else the
+    /// built-in host ([`Client::base_url`]).
+    async fn entry_host(&self) -> String {
+        if let Some(h) = self.host_overrides.get(&self.entry_region) {
+            return h.clone();
+        }
+        match self.doc().await.and_then(|d| d.regions.get(&self.entry_region).map(|r| r.host.clone())) {
+            Some(host) => host,
+            None => self.base_url.clone(),
+        }
+    }
+
+    /// [`Client::entry_host`] or the host of a region, from the copy held now (no fetch): for
+    /// the URL builders, which are not async.
+    fn host_now(&self, region: Option<&str>) -> String {
+        let r = region.map(|r| r.trim().to_ascii_uppercase()).unwrap_or_else(|| self.entry_region.clone());
+        if let Some(h) = self.host_overrides.get(&r) {
+            return h.clone();
+        }
+        if let Some(info) = self.discovery.peek().and_then(|d| d.regions.get(&r).cloned()) {
+            return info.host;
+        }
+        if r == self.entry_region {
+            self.base_url.clone()
+        } else {
+            format!("https://{}.auth.foxlogin.app", r.to_ascii_lowercase())
+        }
+    }
+
+    /// Path of an operation from the copy held now (no fetch), for the URL builders.
+    fn path_now(&self, name: &str, params: &[(&str, &str)]) -> Result<String, Error> {
+        let doc = self.discovery.peek();
+        discovery::resolve(doc.as_deref(), name, params).map(|(_, path)| path)
     }
 
     /// The override for a region the server named, or the host it reported.
@@ -453,13 +708,9 @@ impl<S: SessionStorage> Client<S> {
         if let Some(h) = self.email_hosts.lock().await.get(&k) {
             return Ok(h.clone());
         }
-        let located: Result<LocateResult, Error> = post_json(
-            &self.http,
-            &format!("{}/v1/client/locate", self.base_url),
-            &self.post_headers(),
-            &json!({ "email": email }),
-        )
-        .await;
+        let entry = self.entry_host().await;
+        let located: Result<LocateResult, Error> =
+            self.send(&entry, op!("client.locate"), &[], Some(&json!({ "email": email }))).await;
         match located {
             Ok(r) => {
                 let host = self.override_or(Some(&r.region), &r.host);
@@ -467,7 +718,7 @@ impl<S: SessionStorage> Client<S> {
                 Ok(host)
             }
             Err(e) if e.code == "rate_limited" || e.code == "invalid_publishable_key" => Err(e),
-            Err(_) => Ok(self.base_url.clone()),
+            Err(_) => Ok(entry),
         }
     }
 
@@ -478,13 +729,9 @@ impl<S: SessionStorage> Client<S> {
         if let Some(h) = self.email_hosts.lock().await.get(&k) {
             return Ok(h.clone());
         }
-        let located: Result<LocateResult, Error> = post_json(
-            &self.http,
-            &format!("{}/v1/client/locate", self.base_url),
-            &self.post_headers(),
-            &json!({ "phone": phone }),
-        )
-        .await;
+        let entry = self.entry_host().await;
+        let located: Result<LocateResult, Error> =
+            self.send(&entry, op!("client.locate"), &[], Some(&json!({ "phone": phone }))).await;
         match located {
             Ok(r) => {
                 let host = self.override_or(Some(&r.region), &r.host);
@@ -492,7 +739,7 @@ impl<S: SessionStorage> Client<S> {
                 Ok(host)
             }
             Err(e) if e.code == "rate_limited" || e.code == "invalid_publishable_key" => Err(e),
-            Err(_) => Ok(self.base_url.clone()),
+            Err(_) => Ok(entry),
         }
     }
 
@@ -503,14 +750,17 @@ impl<S: SessionStorage> Client<S> {
     async fn session_host(&self) -> String {
         self.ensure_loaded().await;
         let s = self.session.lock().await.clone();
-        let Some(s) = s else { return self.base_url.clone() };
+        let Some(s) = s else { return self.entry_host().await };
         if let (Some(host), Some(_)) = (&s.host, &s.host_region) {
             return host.clone();
         }
         match account_region(&s) {
             // The key's region maps to `base_url` through the overrides when it was given.
             Some(region) => self.host_of(&region).await,
-            None => s.host.unwrap_or_else(|| self.base_url.clone()),
+            None => match s.host {
+                Some(host) => host,
+                None => self.entry_host().await,
+            },
         }
     }
 
@@ -559,42 +809,53 @@ impl<S: SessionStorage> Client<S> {
     }
 
     /// A call after sign-in at the account's host; follows one `409 wrong_region` and remembers
-    /// the host it names.
-    async fn at_account_host<T: serde::de::DeserializeOwned>(
+    /// the host it names. Returns the raw answer body.
+    async fn at_account_host_bytes(
         &self,
         method: reqwest::Method,
         path: &str,
+        query: &[(String, String)],
         body: Option<&serde_json::Value>,
         token: Option<&str>,
-    ) -> Result<T, Error> {
+    ) -> Result<Vec<u8>, Error> {
         let headers = self.account_headers(token);
         let host = self.session_host().await;
-        match call_json(&self.http, method.clone(), &format!("{host}{path}"), &headers, body).await {
+        let url = discovery::with_query(&format!("{host}{path}"), query)?;
+        match call_bytes(&self.http, method.clone(), &url, &headers, body).await {
             Ok(v) => Ok(v),
             Err(e) => match self.learn_account_host(&e).await? {
-                Some(next) => call_json(&self.http, method, &format!("{next}{path}"), &headers, body).await,
+                Some(next) => {
+                    let url = discovery::with_query(&format!("{next}{path}"), query)?;
+                    call_bytes(&self.http, method, &url, &headers, body).await
+                }
                 None => Err(e),
             },
         }
     }
 
+    /// An operation after sign-in at the account's host (see
+    /// [`Client::at_account_host_bytes`]), decoding the JSON answer.
+    async fn at_account_host<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        params: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+        token: Option<&str>,
+    ) -> Result<T, Error> {
+        let (method, path) = self.route(name, params).await?;
+        decode_json(&self.at_account_host_bytes(method, &path, &[], body, token).await?)
+    }
+
     /// [`Client::at_account_host`] for an answer without a body.
     async fn at_account_host_no_content(
         &self,
-        method: reqwest::Method,
-        path: &str,
+        name: &str,
+        params: &[(&str, &str)],
         body: Option<&serde_json::Value>,
         token: Option<&str>,
     ) -> Result<(), Error> {
-        let headers = self.account_headers(token);
-        let host = self.session_host().await;
-        match call_no_content(&self.http, method.clone(), &format!("{host}{path}"), &headers, body).await {
-            Ok(v) => Ok(v),
-            Err(e) => match self.learn_account_host(&e).await? {
-                Some(next) => call_no_content(&self.http, method, &format!("{next}{path}"), &headers, body).await,
-                None => Err(e),
-            },
-        }
+        let (method, path) = self.route(name, params).await?;
+        self.at_account_host_bytes(method, &path, &[], body, token).await.map(|_| ())
     }
 
     /// Registers a new user. Always resolves to `"verification_sent"`, including when the
@@ -628,18 +889,11 @@ impl<S: SessionStorage> Client<S> {
             body["profile"] = json!(profile);
         }
         // The user is stored in their country's region: send the sign-up to that region's host.
-        let mut host = self.host_of(&self.region_for_country(&input.country).await).await;
-        let result = match post_json::<_, SignUpResult>(
-            &self.http,
-            &format!("{host}/v1/client/sign_up"),
-            &self.post_headers(),
-            &body,
-        )
-        .await
-        {
+        let mut host = self.host_for_new_account(&self.region_for_country(&input.country).await).await;
+        let result = match self.send::<SignUpResult>(&host, op!("client.sign_up"), &[], Some(&body)).await {
             Err(e) if e.code == "wrong_region" && e.details_str("host").is_some() => {
                 host = self.override_or(e.details_str("region"), e.details_str("host").unwrap_or_default());
-                post_json(&self.http, &format!("{host}/v1/client/sign_up"), &self.post_headers(), &body).await?
+                self.send(&host, op!("client.sign_up"), &[], Some(&body)).await?
             }
             other => other?,
         };
@@ -655,8 +909,8 @@ impl<S: SessionStorage> Client<S> {
         if let Some(cfg) = cached.as_ref() {
             return Ok(cfg.clone());
         }
-        let cfg: AppConfig =
-            get_json(&self.http, &format!("{}/v1/client/app", self.base_url), &self.post_headers()).await?;
+        let entry = self.entry_host().await;
+        let cfg: AppConfig = self.send(&entry, op!("client.app"), &[], None).await?;
         *cached = Some(cfg.clone());
         Ok(cfg)
     }
@@ -674,7 +928,7 @@ impl<S: SessionStorage> Client<S> {
     /// # }
     /// ```
     pub async fn check_ip(&self) -> Result<IpCheck, Error> {
-        get_json(&self.http, &format!("{}/v1/client/ip", self.base_url), &self.post_headers()).await
+        self.send(&self.entry_host().await, op!("client.ip"), &[], None).await
     }
 
     /// Is this username or phone number valid and still free in the application (all
@@ -690,20 +944,14 @@ impl<S: SessionStorage> Client<S> {
     /// # }
     /// ```
     pub async fn check_availability(&self, field: &str, value: &str) -> Result<Availability, Error> {
-        post_json(
-            &self.http,
-            &format!("{}/v1/client/check", self.base_url),
-            &self.post_headers(),
-            &json!({ "field": field, "value": value }),
-        )
-        .await
+        self.send(&self.entry_host().await, op!("client.check"), &[], Some(&json!({ "field": field, "value": value }))).await
     }
 
     /// The signed-in user, fresh from the server, with their profile. Fails with
     /// `signed_out` (status 401) when nobody is signed in.
     pub async fn get_profile(&self) -> Result<User, Error> {
         let token = self.get_token().await?.ok_or_else(signed_out)?;
-        let user: User = self.at_account_host(reqwest::Method::GET, "/v1/client/profile", None, Some(&token)).await?;
+        let user: User = self.at_account_host(op!("client.profile.get"), &[], None, Some(&token)).await?;
         self.update_stored_user(user.clone()).await?;
         Ok(user)
     }
@@ -733,7 +981,7 @@ impl<S: SessionStorage> Client<S> {
             body["profile"] = json!(profile);
         }
         let user: User =
-            self.at_account_host(reqwest::Method::PATCH, "/v1/client/profile", Some(&body), Some(&token)).await?;
+            self.at_account_host(op!("client.profile.update"), &[], Some(&body), Some(&token)).await?;
         self.update_stored_user(user.clone()).await?;
         Ok(user)
     }
@@ -757,7 +1005,8 @@ impl<S: SessionStorage> Client<S> {
     /// Keep `state` in the user's session and compare it on return; `country` is used when
     /// Google sign-in creates a new user.
     pub fn google_sign_in_url(&self, redirect_uri: &str, state: Option<&str>, country: Option<&str>) -> String {
-        let mut url = reqwest::Url::parse(&format!("{}/v1/oauth/google/start", self.base_url))
+        let path = self.path_now(op!("oauth.google.start"), &[]).unwrap_or_else(|_| "/v1/oauth/google/start".to_string());
+        let mut url = reqwest::Url::parse(&format!("{}{path}", self.host_now(None)))
             .unwrap_or_else(|_| reqwest::Url::parse("https://invalid.foxlogin.app/v1/oauth/google/start").expect("static URL"));
         {
             let mut query = url.query_pairs_mut();
@@ -780,9 +1029,9 @@ impl<S: SessionStorage> Client<S> {
     pub async fn exchange_google_code(&self, code: &str, region: Option<&str>) -> Result<SignInResult, Error> {
         let host = match region.filter(|r| !r.trim().is_empty()) {
             Some(r) => self.host_of(r).await,
-            None => self.base_url.clone(),
+            None => self.entry_host().await,
         };
-        self.complete_sign_in("/v1/client/oauth/token", json!({ "code": code }), host).await
+        self.complete_sign_in(op!("client.oauth.token"), json!({ "code": code }), host).await
     }
 
     /// Call on the page Google sign-in returns to, with its full URL. Returns `Ok(None)` when
@@ -859,15 +1108,14 @@ impl<S: SessionStorage> Client<S> {
         if let Some(profile) = input.profile {
             body["profile"] = json!(profile);
         }
-        self.complete_sign_in("/v1/client/oauth/complete", body, self.base_url.clone()).await
+        self.complete_sign_in(op!("client.oauth.complete"), body, self.entry_host().await).await
     }
 
     /// Posts to a sign-in-shaped endpoint and either stores the resulting session or, when the
     /// account has two-factor authentication on, returns the MFA token without storing
     /// anything.
-    async fn complete_sign_in(&self, path: &str, body: serde_json::Value, host: String) -> Result<SignInResult, Error> {
-        let response: SignInResponse =
-            post_json(&self.http, &format!("{host}{path}"), &self.post_headers(), &body).await?;
+    async fn complete_sign_in(&self, name: &str, body: serde_json::Value, host: String) -> Result<SignInResult, Error> {
+        let response: SignInResponse = self.send(&host, name, &[], Some(&body)).await?;
         match response {
             SignInResponse::Mfa { status, mfa_token, factors } => {
                 self.mfa_hosts.lock().await.insert(mfa_token.clone(), host);
@@ -892,7 +1140,7 @@ impl<S: SessionStorage> Client<S> {
     /// authentication on, [`SignInResult::MfaRequired`] — finish with [`Client::verify_mfa`].
     pub async fn verify_sign_up(&self, email: &str, code: &str) -> Result<SignInResult, Error> {
         let host = self.host_for_email(email).await?;
-        self.complete_sign_in("/v1/client/sign_up/verify", json!({ "email": email, "code": code }), host).await
+        self.complete_sign_in(op!("client.sign_up.verify"), json!({ "email": email, "code": code }), host).await
     }
 
     /// Authenticates a user. Resolves to [`SignInResult::SignedIn`] (the session is stored) or,
@@ -900,7 +1148,7 @@ impl<S: SessionStorage> Client<S> {
     /// finish with [`Client::verify_mfa`].
     pub async fn sign_in(&self, email: &str, password: &str) -> Result<SignInResult, Error> {
         let host = self.host_for_email(email).await?;
-        self.complete_sign_in("/v1/client/sign_in", json!({ "email": email, "password": password }), host).await
+        self.complete_sign_in(op!("client.sign_in"), json!({ "email": email, "password": password }), host).await
     }
 
     /// Finishes a sign-in that returned [`SignInResult::MfaRequired`]: a 6-digit TOTP code or a
@@ -916,13 +1164,12 @@ impl<S: SessionStorage> Client<S> {
     }
 
     async fn verify_mfa_with(&self, mfa_token: &str, code: &str, factor: Option<&str>) -> Result<User, Error> {
-        let host = self.mfa_hosts.lock().await.get(mfa_token).cloned().unwrap_or_else(|| self.base_url.clone());
+        let host = self.mfa_host(mfa_token).await;
         let mut body = json!({ "mfa_token": mfa_token, "code": code });
         if let Some(factor) = factor {
             body["factor"] = json!(factor);
         }
-        let session: Session =
-            post_json(&self.http, &format!("{host}/v1/client/sign_in/mfa"), &self.post_headers(), &body).await?;
+        let session: Session = self.send(&host, op!("client.sign_in.mfa"), &[], Some(&body)).await?;
         self.mfa_hosts.lock().await.remove(mfa_token);
         self.save(session.user.clone(), session.token, Some(host)).await?;
         Ok(session.user)
@@ -933,7 +1180,7 @@ impl<S: SessionStorage> Client<S> {
     /// [`SignInResult::MfaSetupRequired`] during a sign-in in an application that requires 2FA.
     /// Not active until [`Client::enable_totp`].
     pub async fn setup_totp(&self, mfa_token: Option<&str>) -> Result<TotpSetup, Error> {
-        self.mfa_post("/v1/client/mfa/totp/setup", json!({}), mfa_token).await
+        self.mfa_post(op!("client.mfa.totp.setup"), json!({}), mfa_token).await
     }
 
     /// Turns 2FA on with the first code from the authenticator app. Returns the one-time
@@ -941,7 +1188,7 @@ impl<S: SessionStorage> Client<S> {
     /// `mfa_token` the waiting sign-in finishes too: the session is stored and `user` is the
     /// signed-in user.
     pub async fn enable_totp(&self, code: &str, mfa_token: Option<&str>) -> Result<TotpEnabled, Error> {
-        let r: serde_json::Value = self.mfa_post("/v1/client/mfa/totp/enable", json!({ "code": code }), mfa_token).await?;
+        let r: serde_json::Value = self.mfa_post(op!("client.mfa.totp.enable"), json!({ "code": code }), mfa_token).await?;
         let recovery_codes = r
             .get("recovery_codes")
             .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
@@ -950,7 +1197,10 @@ impl<S: SessionStorage> Client<S> {
         if let Some(token) = mfa_token {
             if r.get("access_token").is_some() {
                 if let Ok(session) = serde_json::from_value::<Session>(r) {
-                    let host = self.mfa_hosts.lock().await.remove(token).unwrap_or_else(|| self.base_url.clone());
+                    let host = match self.mfa_hosts.lock().await.remove(token) {
+                        Some(h) => h,
+                        None => self.entry_host().await,
+                    };
                     self.save(session.user.clone(), session.token, Some(host)).await?;
                     user = Some(session.user);
                 }
@@ -962,40 +1212,40 @@ impl<S: SessionStorage> Client<S> {
     /// Turns 2FA off for the signed-in user; needs a current code (or a recovery code). Fails
     /// with `signed_out` (401) when nobody is signed in.
     pub async fn disable_totp(&self, code: &str) -> Result<(), Error> {
-        self.mfa_post_no_content("/v1/client/mfa/totp/disable", json!({ "code": code }), None).await
+        self.mfa_post_no_content(op!("client.mfa.totp.disable"), json!({ "code": code }), None).await
     }
 
     /// A 2FA call: with the access token at the account's region, or (during a sign-in) with
     /// `mfa_token` in the body, at the host that issued it.
     async fn mfa_post<T: serde::de::DeserializeOwned>(
         &self,
-        path: &str,
+        name: &str,
         mut body: serde_json::Value,
         mfa_token: Option<&str>,
     ) -> Result<T, Error> {
         if let Some(token) = mfa_token {
             body["mfa_token"] = json!(token);
-            let host = self.mfa_hosts.lock().await.get(token).cloned().unwrap_or_else(|| self.base_url.clone());
-            return post_json(&self.http, &format!("{host}{path}"), &self.post_headers(), &body).await;
+            let host = self.mfa_host(token).await;
+            return self.send(&host, name, &[], Some(&body)).await;
         }
         let token = self.get_token().await?.ok_or_else(signed_out)?;
-        self.at_account_host(reqwest::Method::POST, path, Some(&body), Some(&token)).await
+        self.at_account_host(name, &[], Some(&body), Some(&token)).await
     }
 
     /// [`Client::mfa_post`] for an answer without a body.
     async fn mfa_post_no_content(
         &self,
-        path: &str,
+        name: &str,
         mut body: serde_json::Value,
         mfa_token: Option<&str>,
     ) -> Result<(), Error> {
         if let Some(token) = mfa_token {
             body["mfa_token"] = json!(token);
-            let host = self.mfa_hosts.lock().await.get(token).cloned().unwrap_or_else(|| self.base_url.clone());
-            return post_json_no_content(&self.http, &format!("{host}{path}"), &self.post_headers(), &body).await;
+            let host = self.mfa_host(token).await;
+            return self.send_no_content(&host, name, &[], Some(&body)).await;
         }
         let token = self.get_token().await?.ok_or_else(signed_out)?;
-        self.at_account_host_no_content(reqwest::Method::POST, path, Some(&body), Some(&token)).await
+        self.at_account_host_no_content(name, &[], Some(&body), Some(&token)).await
     }
 
     /// SMS sign-in, step 1: sends a 6-digit code to the user with this phone number
@@ -1006,7 +1256,7 @@ impl<S: SessionStorage> Client<S> {
     pub async fn send_sms_code(&self, phone: &str) -> Result<CodeSentResult, Error> {
         let phone = normalize_phone(phone).ok_or_else(invalid_phone)?;
         let host = self.host_for_phone(&phone).await?;
-        post_json(&self.http, &format!("{host}/v1/client/sign_in/sms"), &self.post_headers(), &json!({ "phone": phone })).await
+        self.send(&host, op!("client.sign_in.sms"), &[], Some(&json!({ "phone": phone }))).await
     }
 
     /// SMS sign-in, step 2: the code from the SMS signs the user in. Resolves like
@@ -1014,19 +1264,13 @@ impl<S: SessionStorage> Client<S> {
     pub async fn sign_in_with_sms(&self, phone: &str, code: &str) -> Result<SignInResult, Error> {
         let phone = normalize_phone(phone).unwrap_or_else(|| phone.to_string());
         let host = self.host_for_phone(&phone).await?;
-        self.complete_sign_in("/v1/client/sign_in/sms/verify", json!({ "phone": phone, "code": code }), host).await
+        self.complete_sign_in(op!("client.sign_in.sms.verify"), json!({ "phone": phone, "code": code }), host).await
     }
 
     /// Emails a one-time sign-in code. Always resolves to `{status: "code_sent"}`.
     pub async fn send_sign_in_code(&self, email: &str) -> Result<CodeSentResult, Error> {
         let host = self.host_for_email(email).await?;
-        post_json(
-            &self.http,
-            &format!("{host}/v1/client/sign_in/email_code"),
-            &self.post_headers(),
-            &json!({ "email": email }),
-        )
-        .await
+        self.send(&host, op!("client.sign_in.email_code"), &[], Some(&json!({ "email": email }))).await
     }
 
     /// Signs in with the code emailed by [`Client::send_sign_in_code`] (passwordless).
@@ -1034,7 +1278,7 @@ impl<S: SessionStorage> Client<S> {
     /// [`Client::sign_in`].
     pub async fn sign_in_with_code(&self, email: &str, code: &str) -> Result<SignInResult, Error> {
         let host = self.host_for_email(email).await?;
-        self.complete_sign_in("/v1/client/sign_in/email_code/verify", json!({ "email": email, "code": code }), host).await
+        self.complete_sign_in(op!("client.sign_in.email_code.verify"), json!({ "email": email, "code": code }), host).await
     }
 
     /// Emails a password reset code, or a link when the application uses reset links. Always
@@ -1056,7 +1300,7 @@ impl<S: SessionStorage> Client<S> {
         if let Some(url) = redirect_url {
             body["redirect_url"] = json!(url);
         }
-        post_json(&self.http, &format!("{host}/v1/client/password_reset"), &self.post_headers(), &body).await
+        self.send(&host, op!("client.password_reset"), &[], Some(&body)).await
     }
 
     /// Sets a new password with the code emailed by [`Client::start_password_reset`], ends all
@@ -1065,7 +1309,7 @@ impl<S: SessionStorage> Client<S> {
     pub async fn confirm_password_reset(&self, email: &str, code: &str, password: &str) -> Result<SignInResult, Error> {
         let host = self.host_for_email(email).await?;
         self.complete_sign_in(
-            "/v1/client/password_reset/confirm",
+            op!("client.password_reset.confirm"),
             json!({ "email": email, "code": code, "password": password }),
             host,
         )
@@ -1110,8 +1354,8 @@ impl<S: SessionStorage> Client<S> {
 
         match self
             .at_account_host::<TokenPair>(
-                reqwest::Method::POST,
-                "/v1/client/token",
+                op!("client.token.refresh"),
+                &[],
                 Some(&json!({ "refresh_token": current.refresh_token })),
                 None,
             )
@@ -1138,13 +1382,9 @@ impl<S: SessionStorage> Client<S> {
         let host = self.session_host().await;
         self.clear().await?;
         if let Some(refresh_token) = refresh_token {
-            let _ = post_json_no_content(
-                &self.http,
-                &format!("{host}/v1/client/sign_out"),
-                &self.post_headers(),
-                &json!({ "refresh_token": refresh_token }),
-            )
-            .await;
+            let _ = self
+                .send_no_content(&host, op!("client.sign_out"), &[], Some(&json!({ "refresh_token": refresh_token })))
+                .await;
         }
         Ok(())
     }

@@ -1,5 +1,6 @@
 //! Server-side token verification, backed by Fox Login's JSON Web Key Set.
 
+use crate::discovery::{self, Discovery, Trust, DEFAULT_MANAGEMENT_API};
 use crate::error::Error;
 use crate::types::LabelValue;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -10,10 +11,12 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
-/// The issuer every Fox Login access token carries.
+/// The built-in issuer of Fox Login access tokens, used when the discovery document cannot be
+/// fetched (the document's `issuer` wins, [`VerifyOptions::issuer`] over both).
 pub const ISSUER: &str = "https://api.foxlogin.app";
 
-/// The default JSON Web Key Set endpoint used to verify tokens.
+/// The built-in JSON Web Key Set, used when the discovery document cannot be fetched (the key
+/// sets are the document's `jwks_uris`).
 pub const DEFAULT_JWKS_URL: &str = "https://api.foxlogin.app/.well-known/jwks.json";
 
 /// Size of an encoded ML-DSA-44 public key (FIPS 204 `pkEncode`).
@@ -129,6 +132,12 @@ pub trait KeySource: Send + Sync {
     /// [`KeySource::public_key`] as an Ed25519 key.
     async fn verification_key(&self, kid: &str) -> Result<VerificationKey, Error> {
         self.public_key(kid).await.map(VerificationKey::EdDSA)
+    }
+
+    /// The issuer this source knows for the deployment (the discovery document's `issuer`), or
+    /// `None` to use [`ISSUER`]. [`VerifyOptions::issuer`] wins over it.
+    async fn issuer(&self) -> Option<String> {
+        None
     }
 }
 
@@ -250,22 +259,77 @@ struct Cache {
     keys: HashMap<String, VerificationKey>,
 }
 
-/// Fetches and caches a JSON Web Key Set over HTTP. The cache is valid for `ttl` (default 1
-/// hour); a `kid` that is not found in a fresh cache triggers one refetch, so a freshly rotated
-/// key is picked up without waiting out the full TTL. Unknown kids refetch at most once every
-/// 30 seconds.
+/// Where a [`JwksKeySource`] finds its key sets.
+enum Sets {
+    /// One key set at a fixed URL ([`JwksKeySource::new`], [`VerifyOptions::jwks_url`]).
+    Fixed(String),
+    /// The `jwks_uris` of the deployment's discovery document.
+    Discovered { discovery: Discovery, discovery_url: String, allowed: Vec<String> },
+}
+
+/// Fetches and caches the JSON Web Key Sets of Fox Login over HTTP. By default
+/// ([`JwksKeySource::default`]) the key sets are the `jwks_uris` of the deployment's discovery
+/// document (one per region; a region added later is found on the next refresh of the
+/// document), and the document's `issuer` is the expected issuer. [`JwksKeySource::new`] uses
+/// one fixed key set instead.
+///
+/// The keys are cached for `ttl` (default 1 hour); a `kid` that is not found in a fresh cache
+/// triggers one refetch (after refreshing the discovery document), so a freshly rotated key or
+/// a new region is picked up without waiting out the full TTL. Unknown kids refetch at most once
+/// every 30 seconds. A key set that cannot be fetched does not fail verification while another
+/// one answered.
 pub struct JwksKeySource {
-    url: String,
+    sets: Sets,
     http: reqwest::Client,
     ttl: Duration,
     cache: Mutex<Option<Cache>>,
 }
 
 impl JwksKeySource {
-    /// Creates a key source for `url` with the default 1 hour TTL and a default `reqwest`
-    /// client.
+    /// Creates a key source for one fixed key set at `url` (no discovery), with the default 1
+    /// hour TTL and a default `reqwest` client.
     pub fn new(url: impl Into<String>) -> Self {
-        Self { url: url.into(), http: reqwest::Client::new(), ttl: Duration::from_secs(3600), cache: Mutex::new(None) }
+        Self { sets: Sets::Fixed(url.into()), http: reqwest::Client::new(), ttl: Duration::from_secs(3600), cache: Mutex::new(None) }
+    }
+
+    /// Creates a key source for the key sets of the discovery document at `discovery_url` (a
+    /// base URL such as `https://api.foxlogin.app`, or the document's full URL).
+    pub fn discovered(discovery_url: impl Into<String>) -> Self {
+        let http = reqwest::Client::new();
+        let discovery_url = discovery_url.into();
+        let discovery = Self::make_discovery(&discovery_url, &[], &http);
+        Self {
+            sets: Sets::Discovered { discovery, discovery_url, allowed: Vec::new() },
+            http,
+            ttl: Duration::from_secs(3600),
+            cache: Mutex::new(None),
+        }
+    }
+
+    fn make_discovery(discovery_url: &str, allowed: &[String], http: &reqwest::Client) -> Discovery {
+        let mut trust = Trust::default();
+        trust.allow(discovery_url);
+        for entry in allowed {
+            trust.allow(entry);
+        }
+        Discovery::new(discovery::document_url(discovery_url), http.clone(), trust)
+    }
+
+    fn rebuild_discovery(&mut self) {
+        if let Sets::Discovered { discovery, discovery_url, allowed } = &mut self.sets {
+            *discovery = Self::make_discovery(discovery_url, allowed, &self.http);
+        }
+    }
+
+    /// Lets the discovery document name key sets outside `foxlogin.app` (see
+    /// [`ClientBuilder::allowed_host`](crate::ClientBuilder::allowed_host) for the format). No
+    /// effect on a fixed key set.
+    pub fn allowed_host(mut self, entry: impl Into<String>) -> Self {
+        if let Sets::Discovered { allowed, .. } = &mut self.sets {
+            allowed.push(entry.into());
+        }
+        self.rebuild_discovery();
+        self
     }
 
     /// Overrides the cache TTL (default: 1 hour).
@@ -274,16 +338,54 @@ impl JwksKeySource {
         self
     }
 
-    /// Overrides the `reqwest::Client` used to fetch the JWKS.
+    /// Overrides the `reqwest::Client` used to fetch the key sets and the discovery document.
     pub fn http_client(mut self, http: reqwest::Client) -> Self {
         self.http = http;
+        self.rebuild_discovery();
         self
     }
 
+    /// The key set URLs to use now: the fixed one, or the document's `jwks_uris` (the built-in
+    /// key set when no document could be fetched).
+    async fn urls(&self) -> Vec<String> {
+        match &self.sets {
+            Sets::Fixed(url) => vec![url.clone()],
+            Sets::Discovered { discovery, .. } => match discovery.current().await {
+                Some(doc) if !doc.jwks_uris.is_empty() => doc.jwks_uris.clone(),
+                Some(doc) => vec![format!("{}/.well-known/jwks.json", doc.management_api)],
+                None => vec![format!("{DEFAULT_MANAGEMENT_API}/.well-known/jwks.json")],
+            },
+        }
+    }
+
+    /// Fetches every key set and merges their keys. Fails only when none could be fetched.
     async fn fetch(&self) -> Result<HashMap<String, VerificationKey>, Error> {
+        let mut keys = HashMap::new();
+        let mut first_error = None;
+        let mut fetched_any = false;
+        for url in self.urls().await {
+            match self.fetch_one(&url).await {
+                Ok(set) => {
+                    fetched_any = true;
+                    for (kid, key) in set {
+                        keys.entry(kid).or_insert(key);
+                    }
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        match (fetched_any, first_error) {
+            (false, Some(e)) => Err(e),
+            _ => Ok(keys),
+        }
+    }
+
+    async fn fetch_one(&self, url: &str) -> Result<HashMap<String, VerificationKey>, Error> {
         let res = self
             .http
-            .get(&self.url)
+            .get(url)
             .header("Accept", "application/json")
             .send()
             .await
@@ -307,8 +409,9 @@ impl JwksKeySource {
 }
 
 impl Default for JwksKeySource {
+    /// The key sets of the discovery document at `https://api.foxlogin.app`.
     fn default() -> Self {
-        Self::new(DEFAULT_JWKS_URL)
+        Self::discovered(DEFAULT_MANAGEMENT_API)
     }
 }
 
@@ -331,6 +434,12 @@ impl KeySource for JwksKeySource {
                     return Err(unknown_kid(kid));
                 }
             }
+            // An unknown kid may be a region the held document does not list yet.
+            if let Sets::Discovered { discovery, .. } = &self.sets {
+                if !c.keys.contains_key(kid) {
+                    discovery.refresh(true).await;
+                }
+            }
         }
 
         let keys = self.fetch().await?;
@@ -338,25 +447,50 @@ impl KeySource for JwksKeySource {
         *cache = Some(Cache { fetched_at: Instant::now(), keys });
         key.ok_or_else(|| unknown_kid(kid))
     }
+
+    async fn issuer(&self) -> Option<String> {
+        match &self.sets {
+            Sets::Fixed(_) => None,
+            Sets::Discovered { discovery, .. } => discovery.current().await.map(|d| d.issuer.clone()),
+        }
+    }
 }
 
 /// Configures [`verify_token`]. Created with [`VerifyOptions::new`] (or [`Default`]), which
-/// uses [`JwksKeySource`] against [`DEFAULT_JWKS_URL`].
+/// uses [`JwksKeySource`] with the key sets and issuer of the discovery document of
+/// `https://api.foxlogin.app`.
 pub struct VerifyOptions<K: KeySource = JwksKeySource> {
     keys: K,
     application_id: Option<String>,
     algorithm: Option<TokenAlgorithm>,
+    issuer: Option<String>,
 }
 
 impl VerifyOptions<JwksKeySource> {
-    /// The default options: fetch from [`DEFAULT_JWKS_URL`], no application id check.
+    /// The default options: the key sets (`jwks_uris`) and issuer of the discovery document,
+    /// no application id check.
     pub fn new() -> Self {
-        Self { keys: JwksKeySource::default(), application_id: None, algorithm: None }
+        Self { keys: JwksKeySource::default(), application_id: None, algorithm: None, issuer: None }
     }
 
-    /// Overrides the JWKS endpoint.
+    /// Uses one fixed key set instead of the discovery document's (no discovery; the issuer is
+    /// [`VerifyOptions::issuer`] or [`ISSUER`]).
     pub fn jwks_url(mut self, url: impl Into<String>) -> Self {
         self.keys = JwksKeySource::new(url);
+        self
+    }
+
+    /// Where the discovery document is fetched (a base URL or the document's full URL).
+    /// Default: `https://api.foxlogin.app`. Its host is trusted in the document.
+    pub fn discovery_url(mut self, url: impl Into<String>) -> Self {
+        self.keys = JwksKeySource::discovered(url);
+        self
+    }
+
+    /// Lets the discovery document name key sets outside `foxlogin.app` (see
+    /// [`JwksKeySource::allowed_host`]).
+    pub fn allowed_host(mut self, entry: impl Into<String>) -> Self {
+        self.keys = self.keys.allowed_host(entry);
         self
     }
 }
@@ -384,9 +518,16 @@ impl<K: KeySource> VerifyOptions<K> {
         self
     }
 
+    /// The expected `iss`: wins over the discovery document's `issuer` and [`ISSUER`]. Set it
+    /// for a deployment under another name (its servers' `FOX_ISSUER`).
+    pub fn issuer(mut self, issuer: impl Into<String>) -> Self {
+        self.issuer = Some(issuer.into());
+        self
+    }
+
     /// Overrides the key source entirely. Inject a [`StaticKeySource`] in tests.
     pub fn keys<K2: KeySource>(self, keys: K2) -> VerifyOptions<K2> {
-        VerifyOptions { keys, application_id: self.application_id, algorithm: self.algorithm }
+        VerifyOptions { keys, application_id: self.application_id, algorithm: self.algorithm, issuer: self.issuer }
     }
 }
 
@@ -426,6 +567,10 @@ pub async fn verify_token<K: KeySource>(token: &str, opts: &VerifyOptions<K>) ->
     }
 
     let key = opts.keys.verification_key(kid).await?;
+    let issuer = match &opts.issuer {
+        Some(i) => i.clone(),
+        None => opts.keys.issuer().await.unwrap_or_else(|| ISSUER.to_string()),
+    };
     if key.algorithm() != alg {
         return Err(invalid_token("the token's algorithm is not the algorithm of its key"));
     }
@@ -436,7 +581,7 @@ pub async fn verify_token<K: KeySource>(token: &str, opts: &VerifyOptions<K>) ->
             validation.leeway = LEEWAY_SECS as u64;
             validation.validate_nbf = true;
             validation.set_required_spec_claims(&["exp", "iss", "sub"]);
-            validation.set_issuer(&[ISSUER]);
+            validation.set_issuer(&[issuer.as_str()]);
             validation.validate_aud = false;
             jsonwebtoken::decode::<SessionClaims>(token, &key, &validation)
                 .map_err(|e| invalid_token(e.to_string()))?
@@ -447,7 +592,7 @@ pub async fn verify_token<K: KeySource>(token: &str, opts: &VerifyOptions<K>) ->
             let payload = URL_SAFE_NO_PAD.decode(parts[1]).map_err(|_| invalid_token("the token's payload is not base64url"))?;
             let raw: serde_json::Value =
                 serde_json::from_slice(&payload).map_err(|_| invalid_token("the token's payload is not JSON"))?;
-            check_registered_claims(&raw)?;
+            check_registered_claims(&raw, &issuer)?;
             serde_json::from_value(raw).map_err(|e| invalid_token(format!("the token's claims are not valid: {e}")))?
         }
     };
@@ -469,8 +614,8 @@ fn now_secs() -> i64 {
 }
 
 /// `iss`, `exp` (60 s leeway), `nbf` and `sub` of a token checked without `jsonwebtoken`.
-fn check_registered_claims(raw: &serde_json::Value) -> Result<(), Error> {
-    if raw.get("iss").and_then(|v| v.as_str()) != Some(ISSUER) {
+fn check_registered_claims(raw: &serde_json::Value, issuer: &str) -> Result<(), Error> {
+    if raw.get("iss").and_then(|v| v.as_str()) != Some(issuer) {
         return Err(invalid_token("the token has the wrong issuer"));
     }
     let now = now_secs();

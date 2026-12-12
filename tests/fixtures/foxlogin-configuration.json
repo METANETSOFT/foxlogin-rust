@@ -1,0 +1,1286 @@
+{
+ "version": 1,
+ "issuer": "https://api.foxlogin.app",
+ "management_api": "https://api.foxlogin.app",
+ "callback": "https://callback.foxlogin.app",
+ "default_region": "EU",
+ "regions": {
+  "EU": {
+   "host": "https://eu.auth.foxlogin.app",
+   "jwks_uri": "https://eu.auth.foxlogin.app/.well-known/jwks.json",
+   "status": "active"
+  },
+  "TR": {
+   "host": "https://tr.auth.foxlogin.app",
+   "jwks_uri": "https://tr.auth.foxlogin.app/.well-known/jwks.json",
+   "status": "active"
+  }
+ },
+ "jwks_uris": [
+  "https://eu.auth.foxlogin.app/.well-known/jwks.json",
+  "https://tr.auth.foxlogin.app/.well-known/jwks.json"
+ ],
+ "operations": {
+  "admin.admins.create": {
+   "method": "POST",
+   "path": "/v1/admin/admins",
+   "server": "management"
+  },
+  "admin.admins.delete": {
+   "method": "DELETE",
+   "path": "/v1/admin/admins/{user_id}",
+   "server": "management"
+  },
+  "admin.admins.list": {
+   "method": "GET",
+   "path": "/v1/admin/admins",
+   "server": "management"
+  },
+  "admin.audit_log.export": {
+   "method": "GET",
+   "path": "/v1/admin/audit-log/export",
+   "server": "management"
+  },
+  "admin.audit_log.list": {
+   "method": "GET",
+   "path": "/v1/admin/audit-log",
+   "server": "management"
+  },
+  "admin.coupons.create": {
+   "method": "POST",
+   "path": "/v1/admin/coupons",
+   "server": "management"
+  },
+  "admin.coupons.disable": {
+   "method": "POST",
+   "path": "/v1/admin/coupons/{coupon_id}/disable",
+   "server": "management"
+  },
+  "admin.coupons.list": {
+   "method": "GET",
+   "path": "/v1/admin/coupons",
+   "server": "management"
+  },
+  "admin.email_templates.delete_language": {
+   "method": "DELETE",
+   "path": "/v1/admin/email-templates/{template}/languages/{language}",
+   "server": "management"
+  },
+  "admin.email_templates.list": {
+   "method": "GET",
+   "path": "/v1/admin/email-templates",
+   "server": "management"
+  },
+  "admin.email_templates.preview": {
+   "method": "POST",
+   "path": "/v1/admin/email-templates/{template}/preview",
+   "server": "management"
+  },
+  "admin.email_templates.send_test": {
+   "method": "POST",
+   "path": "/v1/admin/email-templates/{template}/test",
+   "server": "management"
+  },
+  "admin.email_templates.set_language": {
+   "method": "PUT",
+   "path": "/v1/admin/email-templates/{template}/languages/{language}",
+   "server": "management"
+  },
+  "admin.feedback.export": {
+   "method": "GET",
+   "path": "/v1/admin/feedback/export",
+   "server": "management"
+  },
+  "admin.feedback.get": {
+   "method": "GET",
+   "path": "/v1/admin/feedback/{feedback_id}",
+   "server": "management"
+  },
+  "admin.feedback.list": {
+   "method": "GET",
+   "path": "/v1/admin/feedback",
+   "server": "management"
+  },
+  "admin.feedback.merge": {
+   "method": "POST",
+   "path": "/v1/admin/feedback/{feedback_id}/merge",
+   "server": "management"
+  },
+  "admin.feedback.reply": {
+   "method": "POST",
+   "path": "/v1/admin/feedback/{feedback_id}/messages",
+   "server": "management"
+  },
+  "admin.feedback.screenshot": {
+   "method": "GET",
+   "path": "/v1/admin/feedback/{feedback_id}/screenshot",
+   "server": "management"
+  },
+  "admin.feedback.unmerge": {
+   "method": "DELETE",
+   "path": "/v1/admin/feedback/{feedback_id}/merge",
+   "server": "management"
+  },
+  "admin.feedback.update": {
+   "method": "PATCH",
+   "path": "/v1/admin/feedback/{feedback_id}",
+   "server": "management"
+  },
+  "admin.feedback.view_as_tenant": {
+   "method": "POST",
+   "path": "/v1/admin/feedback/{feedback_id}/access/sessions",
+   "server": "management"
+  },
+  "admin.free_plan.get": {
+   "method": "GET",
+   "path": "/v1/admin/free-plan",
+   "server": "management"
+  },
+  "admin.free_plan.send_upgrade_email": {
+   "method": "POST",
+   "path": "/v1/admin/free-plan/tenants/{tenant_id}/upgrade-email",
+   "server": "management"
+  },
+  "admin.free_plan.set": {
+   "method": "PUT",
+   "path": "/v1/admin/free-plan",
+   "server": "management"
+  },
+  "admin.overview": {
+   "method": "GET",
+   "path": "/v1/admin/overview",
+   "server": "management"
+  },
+  "admin.plan_requests.approve": {
+   "method": "POST",
+   "path": "/v1/admin/plan-requests/{request_id}/approve",
+   "server": "management"
+  },
+  "admin.plan_requests.list": {
+   "method": "GET",
+   "path": "/v1/admin/plan-requests",
+   "server": "management"
+  },
+  "admin.plan_requests.reject": {
+   "method": "POST",
+   "path": "/v1/admin/plan-requests/{request_id}/reject",
+   "server": "management"
+  },
+  "admin.plans.archive": {
+   "method": "POST",
+   "path": "/v1/admin/plans/{plan_id}/archive",
+   "server": "management"
+  },
+  "admin.plans.create": {
+   "method": "POST",
+   "path": "/v1/admin/plans",
+   "server": "management"
+  },
+  "admin.plans.list": {
+   "method": "GET",
+   "path": "/v1/admin/plans",
+   "server": "management"
+  },
+  "admin.plans.unarchive": {
+   "method": "POST",
+   "path": "/v1/admin/plans/{plan_id}/unarchive",
+   "server": "management"
+  },
+  "admin.plans.update": {
+   "method": "PATCH",
+   "path": "/v1/admin/plans/{plan_id}",
+   "server": "management"
+  },
+  "admin.regions.list": {
+   "method": "GET",
+   "path": "/v1/admin/regions",
+   "server": "management"
+  },
+  "admin.routing.list": {
+   "method": "GET",
+   "path": "/v1/admin/routing",
+   "server": "management"
+  },
+  "admin.routing.reset": {
+   "method": "POST",
+   "path": "/v1/admin/routing/{country}/reset",
+   "server": "management"
+  },
+  "admin.routing.set": {
+   "method": "PUT",
+   "path": "/v1/admin/routing/{country}",
+   "server": "management"
+  },
+  "admin.settings.get": {
+   "method": "GET",
+   "path": "/v1/admin/settings",
+   "server": "management"
+  },
+  "admin.signing_keys.list": {
+   "method": "GET",
+   "path": "/v1/admin/signing-keys",
+   "server": "management"
+  },
+  "admin.signing_keys.rotate": {
+   "method": "POST",
+   "path": "/v1/admin/signing-keys/rotate",
+   "server": "management"
+  },
+  "admin.sms.usage": {
+   "method": "GET",
+   "path": "/v1/admin/sms",
+   "server": "management"
+  },
+  "admin.tenants.create": {
+   "method": "POST",
+   "path": "/v1/admin/tenants",
+   "server": "management"
+  },
+  "admin.tenants.disable": {
+   "method": "POST",
+   "path": "/v1/admin/tenants/{tenant_id}/disable",
+   "server": "management"
+  },
+  "admin.tenants.enable": {
+   "method": "POST",
+   "path": "/v1/admin/tenants/{tenant_id}/enable",
+   "server": "management"
+  },
+  "admin.tenants.export": {
+   "method": "GET",
+   "path": "/v1/admin/tenants/export",
+   "server": "management"
+  },
+  "admin.tenants.get": {
+   "method": "GET",
+   "path": "/v1/admin/tenants/{tenant_id}",
+   "server": "management"
+  },
+  "admin.tenants.list": {
+   "method": "GET",
+   "path": "/v1/admin/tenants",
+   "server": "management"
+  },
+  "admin.tenants.placement": {
+   "method": "GET",
+   "path": "/v1/admin/tenants/placement",
+   "server": "management"
+  },
+  "admin.tenants.plan.preview": {
+   "method": "POST",
+   "path": "/v1/admin/tenants/{tenant_id}/plan/preview",
+   "server": "management"
+  },
+  "admin.tenants.plan.set": {
+   "method": "PUT",
+   "path": "/v1/admin/tenants/{tenant_id}/plan",
+   "server": "management"
+  },
+  "admin.tenants.resend_owner_invitation": {
+   "method": "POST",
+   "path": "/v1/admin/tenants/{tenant_id}/owner-invitation",
+   "server": "management"
+  },
+  "admin.tenants.sms.disable": {
+   "method": "POST",
+   "path": "/v1/admin/tenants/{tenant_id}/sms/disable",
+   "server": "management"
+  },
+  "admin.tenants.sms.enable": {
+   "method": "POST",
+   "path": "/v1/admin/tenants/{tenant_id}/sms/enable",
+   "server": "management"
+  },
+  "admin.tenants.sms.usage": {
+   "method": "GET",
+   "path": "/v1/admin/tenants/{tenant_id}/sms",
+   "server": "management"
+  },
+  "admin.users.find": {
+   "method": "GET",
+   "path": "/v1/admin/users",
+   "server": "management"
+  },
+  "api_keys.create": {
+   "method": "POST",
+   "path": "/v1/api_keys",
+   "server": "management"
+  },
+  "api_keys.delete": {
+   "method": "DELETE",
+   "path": "/v1/api_keys/{key_id}",
+   "server": "management"
+  },
+  "api_keys.list": {
+   "method": "GET",
+   "path": "/v1/api_keys",
+   "server": "management"
+  },
+  "api_keys.update": {
+   "method": "PATCH",
+   "path": "/v1/api_keys/{key_id}",
+   "server": "management"
+  },
+  "api_keys.usage": {
+   "method": "GET",
+   "path": "/v1/api_keys/usage",
+   "server": "management"
+  },
+  "applications.allowed_origins.get": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/allowed-origins",
+   "server": "management"
+  },
+  "applications.allowed_origins.set": {
+   "method": "PUT",
+   "path": "/v1/applications/{app_id}/allowed-origins",
+   "server": "management"
+  },
+  "applications.create": {
+   "method": "POST",
+   "path": "/v1/applications",
+   "server": "management"
+  },
+  "applications.data_region": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/data-region",
+   "server": "management"
+  },
+  "applications.delete": {
+   "method": "DELETE",
+   "path": "/v1/applications/{app_id}",
+   "server": "management"
+  },
+  "applications.domain.delete": {
+   "method": "DELETE",
+   "path": "/v1/applications/{app_id}/domain",
+   "server": "management"
+  },
+  "applications.domain.get": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/domain",
+   "server": "management"
+  },
+  "applications.domain.set": {
+   "method": "PUT",
+   "path": "/v1/applications/{app_id}/domain",
+   "server": "management"
+  },
+  "applications.domain.verify": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/domain/verify",
+   "server": "management"
+  },
+  "applications.get": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}",
+   "server": "management"
+  },
+  "applications.list": {
+   "method": "GET",
+   "path": "/v1/applications",
+   "server": "management"
+  },
+  "applications.providers.get": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/providers/{provider}",
+   "server": "management"
+  },
+  "applications.providers.list": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/providers",
+   "server": "management"
+  },
+  "applications.providers.set": {
+   "method": "PUT",
+   "path": "/v1/applications/{app_id}/providers/{provider}",
+   "server": "management"
+  },
+  "applications.providers.test": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/providers/{provider}/test",
+   "server": "management"
+  },
+  "applications.restore": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/restore",
+   "server": "management"
+  },
+  "applications.stats": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/stats",
+   "server": "management"
+  },
+  "applications.update": {
+   "method": "PATCH",
+   "path": "/v1/applications/{app_id}",
+   "server": "management"
+  },
+  "billing.checkout": {
+   "method": "POST",
+   "path": "/v1/billing/checkout",
+   "server": "management"
+  },
+  "billing.coupon.check": {
+   "method": "POST",
+   "path": "/v1/billing/coupon",
+   "server": "management"
+  },
+  "billing.get": {
+   "method": "GET",
+   "path": "/v1/billing",
+   "server": "management"
+  },
+  "billing.plan.change": {
+   "method": "POST",
+   "path": "/v1/billing/plan",
+   "server": "management"
+  },
+  "billing.plan.withdraw_request": {
+   "method": "DELETE",
+   "path": "/v1/billing/plan",
+   "server": "management"
+  },
+  "billing.portal": {
+   "method": "POST",
+   "path": "/v1/billing/portal",
+   "server": "management"
+  },
+  "blocked_ips.create": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/blocked-ips",
+   "server": "management"
+  },
+  "blocked_ips.delete": {
+   "method": "DELETE",
+   "path": "/v1/applications/{app_id}/blocked-ips/{block_id}",
+   "server": "management"
+  },
+  "blocked_ips.list": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/blocked-ips",
+   "server": "management"
+  },
+  "client.app": {
+   "method": "GET",
+   "path": "/v1/client/app",
+   "server": "region"
+  },
+  "client.check": {
+   "method": "POST",
+   "path": "/v1/client/check",
+   "server": "region"
+  },
+  "client.hosted.authorize": {
+   "method": "POST",
+   "path": "/v1/client/hosted/authorize",
+   "server": "region"
+  },
+  "client.hosted.token": {
+   "method": "POST",
+   "path": "/v1/client/hosted/token",
+   "server": "region"
+  },
+  "client.invitations.accept": {
+   "method": "POST",
+   "path": "/v1/client/invitations/accept",
+   "server": "region"
+  },
+  "client.invitations.lookup": {
+   "method": "POST",
+   "path": "/v1/client/invitations/lookup",
+   "server": "region"
+  },
+  "client.ip": {
+   "method": "GET",
+   "path": "/v1/client/ip",
+   "server": "region"
+  },
+  "client.locate": {
+   "method": "POST",
+   "path": "/v1/client/locate",
+   "server": "region"
+  },
+  "client.mfa.sms.enable": {
+   "method": "POST",
+   "path": "/v1/client/mfa/sms/enable",
+   "server": "region"
+  },
+  "client.mfa.sms.remove": {
+   "method": "POST",
+   "path": "/v1/client/mfa/sms/remove",
+   "server": "region"
+  },
+  "client.mfa.sms.send": {
+   "method": "POST",
+   "path": "/v1/client/mfa/sms/send",
+   "server": "region"
+  },
+  "client.mfa.sms.setup": {
+   "method": "POST",
+   "path": "/v1/client/mfa/sms/setup",
+   "server": "region"
+  },
+  "client.mfa.totp.disable": {
+   "method": "POST",
+   "path": "/v1/client/mfa/totp/disable",
+   "server": "region"
+  },
+  "client.mfa.totp.enable": {
+   "method": "POST",
+   "path": "/v1/client/mfa/totp/enable",
+   "server": "region"
+  },
+  "client.mfa.totp.setup": {
+   "method": "POST",
+   "path": "/v1/client/mfa/totp/setup",
+   "server": "region"
+  },
+  "client.oauth.complete": {
+   "method": "POST",
+   "path": "/v1/client/oauth/complete",
+   "server": "region"
+  },
+  "client.oauth.link": {
+   "method": "POST",
+   "path": "/v1/client/oauth/link",
+   "server": "region"
+  },
+  "client.oauth.link.start": {
+   "method": "POST",
+   "path": "/v1/client/oauth/link/start",
+   "server": "region"
+  },
+  "client.oauth.token": {
+   "method": "POST",
+   "path": "/v1/client/oauth/token",
+   "server": "region"
+  },
+  "client.passkeys.delete": {
+   "method": "DELETE",
+   "path": "/v1/client/passkeys/{passkey_id}",
+   "server": "region"
+  },
+  "client.passkeys.list": {
+   "method": "GET",
+   "path": "/v1/client/passkeys",
+   "server": "region"
+  },
+  "client.passkeys.register.finish": {
+   "method": "POST",
+   "path": "/v1/client/passkeys/register/finish",
+   "server": "region"
+  },
+  "client.passkeys.register.start": {
+   "method": "POST",
+   "path": "/v1/client/passkeys/register/start",
+   "server": "region"
+  },
+  "client.passkeys.update": {
+   "method": "PATCH",
+   "path": "/v1/client/passkeys/{passkey_id}",
+   "server": "region"
+  },
+  "client.password.change": {
+   "method": "POST",
+   "path": "/v1/client/password",
+   "server": "region"
+  },
+  "client.password_reset": {
+   "method": "POST",
+   "path": "/v1/client/password_reset",
+   "server": "region"
+  },
+  "client.password_reset.confirm": {
+   "method": "POST",
+   "path": "/v1/client/password_reset/confirm",
+   "server": "region"
+  },
+  "client.password_reset.link.check": {
+   "method": "POST",
+   "path": "/v1/client/password_reset/link/check",
+   "server": "region"
+  },
+  "client.password_reset.link.confirm": {
+   "method": "POST",
+   "path": "/v1/client/password_reset/link/confirm",
+   "server": "region"
+  },
+  "client.profile.get": {
+   "method": "GET",
+   "path": "/v1/client/profile",
+   "server": "region"
+  },
+  "client.profile.update": {
+   "method": "PATCH",
+   "path": "/v1/client/profile",
+   "server": "region"
+  },
+  "client.sessions.list": {
+   "method": "GET",
+   "path": "/v1/client/sessions",
+   "server": "region"
+  },
+  "client.sessions.revoke": {
+   "method": "DELETE",
+   "path": "/v1/client/sessions/{session_id}",
+   "server": "region"
+  },
+  "client.sessions.revoke_others": {
+   "method": "POST",
+   "path": "/v1/client/sessions/revoke_others",
+   "server": "region"
+  },
+  "client.sign_in": {
+   "method": "POST",
+   "path": "/v1/client/sign_in",
+   "server": "region"
+  },
+  "client.sign_in.email_code": {
+   "method": "POST",
+   "path": "/v1/client/sign_in/email_code",
+   "server": "region"
+  },
+  "client.sign_in.email_code.verify": {
+   "method": "POST",
+   "path": "/v1/client/sign_in/email_code/verify",
+   "server": "region"
+  },
+  "client.sign_in.magic_link": {
+   "method": "POST",
+   "path": "/v1/client/sign_in/magic_link",
+   "server": "region"
+  },
+  "client.sign_in.magic_link.code": {
+   "method": "POST",
+   "path": "/v1/client/sign_in/magic_link/code",
+   "server": "region"
+  },
+  "client.sign_in.magic_link.verify": {
+   "method": "POST",
+   "path": "/v1/client/sign_in/magic_link/verify",
+   "server": "region"
+  },
+  "client.sign_in.mfa": {
+   "method": "POST",
+   "path": "/v1/client/sign_in/mfa",
+   "server": "region"
+  },
+  "client.sign_in.mfa.passkey": {
+   "method": "POST",
+   "path": "/v1/client/sign_in/mfa/passkey",
+   "server": "region"
+  },
+  "client.sign_in.mfa.passkey.verify": {
+   "method": "POST",
+   "path": "/v1/client/sign_in/mfa/passkey/verify",
+   "server": "region"
+  },
+  "client.sign_in.mfa.sms": {
+   "method": "POST",
+   "path": "/v1/client/sign_in/mfa/sms",
+   "server": "region"
+  },
+  "client.sign_in.passkey": {
+   "method": "POST",
+   "path": "/v1/client/sign_in/passkey",
+   "server": "region"
+  },
+  "client.sign_in.passkey.verify": {
+   "method": "POST",
+   "path": "/v1/client/sign_in/passkey/verify",
+   "server": "region"
+  },
+  "client.sign_in.sms": {
+   "method": "POST",
+   "path": "/v1/client/sign_in/sms",
+   "server": "region"
+  },
+  "client.sign_in.sms.verify": {
+   "method": "POST",
+   "path": "/v1/client/sign_in/sms/verify",
+   "server": "region"
+  },
+  "client.sign_out": {
+   "method": "POST",
+   "path": "/v1/client/sign_out",
+   "server": "region"
+  },
+  "client.sign_up": {
+   "method": "POST",
+   "path": "/v1/client/sign_up",
+   "server": "region"
+  },
+  "client.sign_up.code": {
+   "method": "POST",
+   "path": "/v1/client/sign_up/code",
+   "server": "region"
+  },
+  "client.sign_up.complete": {
+   "method": "POST",
+   "path": "/v1/client/sign_up/complete",
+   "server": "region"
+  },
+  "client.sign_up.start": {
+   "method": "POST",
+   "path": "/v1/client/sign_up/start",
+   "server": "region"
+  },
+  "client.sign_up.verify": {
+   "method": "POST",
+   "path": "/v1/client/sign_up/verify",
+   "server": "region"
+  },
+  "client.step_up": {
+   "method": "POST",
+   "path": "/v1/client/step_up",
+   "server": "region"
+  },
+  "client.token.refresh": {
+   "method": "POST",
+   "path": "/v1/client/token",
+   "server": "region"
+  },
+  "discovery.get": {
+   "method": "GET",
+   "path": "/.well-known/foxlogin-configuration",
+   "server": "management",
+   "also": [
+    "region"
+   ]
+  },
+  "email_templates.delete_country": {
+   "method": "DELETE",
+   "path": "/v1/applications/{app_id}/email-templates/{template}/countries/{country}",
+   "server": "management"
+  },
+  "email_templates.delete_language": {
+   "method": "DELETE",
+   "path": "/v1/applications/{app_id}/email-templates/{template}/languages/{language}",
+   "server": "management"
+  },
+  "email_templates.list": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/email-templates",
+   "server": "management"
+  },
+  "email_templates.preview": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/email-templates/{template}/preview",
+   "server": "management"
+  },
+  "email_templates.send_test": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/email-templates/{template}/test",
+   "server": "management"
+  },
+  "email_templates.set_country": {
+   "method": "PUT",
+   "path": "/v1/applications/{app_id}/email-templates/{template}/countries/{country}",
+   "server": "management"
+  },
+  "email_templates.set_enabled": {
+   "method": "PUT",
+   "path": "/v1/applications/{app_id}/email-templates/{template}/enabled",
+   "server": "management"
+  },
+  "email_templates.set_language": {
+   "method": "PUT",
+   "path": "/v1/applications/{app_id}/email-templates/{template}/languages/{language}",
+   "server": "management"
+  },
+  "email_templates.set_logo": {
+   "method": "PUT",
+   "path": "/v1/applications/{app_id}/email-logo",
+   "server": "management"
+  },
+  "email_templates.set_sender": {
+   "method": "PUT",
+   "path": "/v1/applications/{app_id}/email-sender",
+   "server": "management"
+  },
+  "events.export": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/events/export",
+   "server": "management"
+  },
+  "events.get": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/events/{event_id}",
+   "server": "management"
+  },
+  "events.list": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/events",
+   "server": "management"
+  },
+  "events.summary": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/events/summary",
+   "server": "management"
+  },
+  "feedback.access.end": {
+   "method": "DELETE",
+   "path": "/v1/feedback/{feedback_id}/access",
+   "server": "management"
+  },
+  "feedback.access.grant": {
+   "method": "POST",
+   "path": "/v1/feedback/{feedback_id}/access",
+   "server": "management"
+  },
+  "feedback.create": {
+   "method": "POST",
+   "path": "/v1/feedback",
+   "server": "management"
+  },
+  "feedback.get": {
+   "method": "GET",
+   "path": "/v1/feedback/{feedback_id}",
+   "server": "management"
+  },
+  "feedback.list": {
+   "method": "GET",
+   "path": "/v1/feedback",
+   "server": "management"
+  },
+  "feedback.reply": {
+   "method": "POST",
+   "path": "/v1/feedback/{feedback_id}/messages",
+   "server": "management"
+  },
+  "feedback.screenshot.delete": {
+   "method": "DELETE",
+   "path": "/v1/feedback/{feedback_id}/screenshot",
+   "server": "management"
+  },
+  "feedback.screenshot.get": {
+   "method": "GET",
+   "path": "/v1/feedback/{feedback_id}/screenshot",
+   "server": "management"
+  },
+  "feedback.screenshot.set": {
+   "method": "PUT",
+   "path": "/v1/feedback/{feedback_id}/screenshot",
+   "server": "management"
+  },
+  "hosted.invitation": {
+   "method": "GET",
+   "path": "/hosted/invitation",
+   "server": "hosted"
+  },
+  "hosted.magic_link": {
+   "method": "GET",
+   "path": "/hosted/magic-link",
+   "server": "hosted"
+  },
+  "hosted.phone": {
+   "method": "GET",
+   "path": "/hosted/phone",
+   "server": "hosted"
+  },
+  "hosted.preview": {
+   "method": "GET",
+   "path": "/hosted/preview",
+   "server": "hosted"
+  },
+  "hosted.reset_password": {
+   "method": "GET",
+   "path": "/hosted/reset-password",
+   "server": "hosted"
+  },
+  "hosted.sign_in": {
+   "method": "GET",
+   "path": "/hosted/sign-in",
+   "server": "hosted"
+  },
+  "hosted.sign_out": {
+   "method": "GET",
+   "path": "/hosted/sign-out",
+   "server": "hosted"
+  },
+  "hosted.sign_out.confirm": {
+   "method": "POST",
+   "path": "/hosted/sign-out",
+   "server": "hosted"
+  },
+  "hosted.sign_up": {
+   "method": "GET",
+   "path": "/hosted/sign-up",
+   "server": "hosted"
+  },
+  "hosted.two_factor": {
+   "method": "GET",
+   "path": "/hosted/two-factor",
+   "server": "hosted"
+  },
+  "hosted.verify_email": {
+   "method": "GET",
+   "path": "/hosted/verify-email",
+   "server": "hosted"
+  },
+  "invitations.create": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/invitations",
+   "server": "management"
+  },
+  "invitations.create_bulk": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/invitations/bulk",
+   "server": "management"
+  },
+  "invitations.get": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/invitations/{invitation_id}",
+   "server": "management"
+  },
+  "invitations.list": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/invitations",
+   "server": "management"
+  },
+  "invitations.resend": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/invitations/{invitation_id}/resend",
+   "server": "management"
+  },
+  "invitations.revoke": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/invitations/{invitation_id}/revoke",
+   "server": "management"
+  },
+  "jobs.download": {
+   "method": "GET",
+   "path": "/v1/jobs/{job_id}/download",
+   "server": "management"
+  },
+  "jobs.get": {
+   "method": "GET",
+   "path": "/v1/jobs/{job_id}",
+   "server": "management"
+  },
+  "keys.jwks": {
+   "method": "GET",
+   "path": "/.well-known/jwks.json",
+   "server": "management",
+   "also": [
+    "region"
+   ]
+  },
+  "label_groups.create": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/label-groups",
+   "server": "management"
+  },
+  "label_groups.delete": {
+   "method": "DELETE",
+   "path": "/v1/applications/{app_id}/label-groups/{key}",
+   "server": "management"
+  },
+  "label_groups.get": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/label-groups/{key}",
+   "server": "management"
+  },
+  "label_groups.list": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/label-groups",
+   "server": "management"
+  },
+  "label_groups.update": {
+   "method": "PATCH",
+   "path": "/v1/applications/{app_id}/label-groups/{key}",
+   "server": "management"
+  },
+  "labels.import": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/labels/import",
+   "server": "management"
+  },
+  "mcp.message": {
+   "method": "POST",
+   "path": "/mcp",
+   "server": "management"
+  },
+  "mcp.stream": {
+   "method": "GET",
+   "path": "/mcp",
+   "server": "management"
+  },
+  "me.get": {
+   "method": "GET",
+   "path": "/v1/me",
+   "server": "management"
+  },
+  "me.tenants.create": {
+   "method": "POST",
+   "path": "/v1/me/tenants",
+   "server": "management"
+  },
+  "me.tenants.leave": {
+   "method": "POST",
+   "path": "/v1/me/tenants/{tenant_id}/leave",
+   "server": "management"
+  },
+  "messages.get": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/messages/{message_id}",
+   "server": "management"
+  },
+  "oauth.callback": {
+   "method": "GET",
+   "path": "/v1/oauth/{provider}/callback",
+   "server": "callback"
+  },
+  "oauth.callback.form_post": {
+   "method": "POST",
+   "path": "/v1/oauth/{provider}/callback",
+   "server": "callback"
+  },
+  "oauth.google.callback": {
+   "method": "GET",
+   "path": "/v1/oauth/google/callback",
+   "server": "callback"
+  },
+  "oauth.google.start": {
+   "method": "GET",
+   "path": "/v1/oauth/google/start",
+   "server": "hosted"
+  },
+  "oauth.start": {
+   "method": "GET",
+   "path": "/v1/oauth/{provider}/start",
+   "server": "hosted"
+  },
+  "plans.list": {
+   "method": "GET",
+   "path": "/v1/plans",
+   "server": "management"
+  },
+  "quickstart.create": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/quickstart",
+   "server": "management"
+  },
+  "quickstart.redeem": {
+   "method": "GET",
+   "path": "/v1/quickstart/{token}",
+   "server": "management"
+  },
+  "secret_keys.create": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/secret_keys",
+   "server": "management"
+  },
+  "secret_keys.list": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/secret_keys",
+   "server": "management"
+  },
+  "secret_keys.revoke": {
+   "method": "DELETE",
+   "path": "/v1/applications/{app_id}/secret_keys/{key_id}",
+   "server": "management"
+  },
+  "secret_keys.roll": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/secret_keys/{key_id}/roll",
+   "server": "management"
+  },
+  "sms.usage": {
+   "method": "GET",
+   "path": "/v1/sms/usage",
+   "server": "management"
+  },
+  "stats.get": {
+   "method": "GET",
+   "path": "/v1/stats",
+   "server": "management"
+  },
+  "stripe.webhook": {
+   "method": "POST",
+   "path": "/v1/stripe/webhook",
+   "server": "management"
+  },
+  "team.invitations.accept": {
+   "method": "POST",
+   "path": "/v1/invitations/accept",
+   "server": "management"
+  },
+  "team.invitations.create": {
+   "method": "POST",
+   "path": "/v1/invitations",
+   "server": "management"
+  },
+  "team.invitations.delete": {
+   "method": "DELETE",
+   "path": "/v1/invitations/{invitation_id}",
+   "server": "management"
+  },
+  "team.invitations.list": {
+   "method": "GET",
+   "path": "/v1/invitations",
+   "server": "management"
+  },
+  "team.invitations.resend": {
+   "method": "POST",
+   "path": "/v1/invitations/{invitation_id}/resend",
+   "server": "management"
+  },
+  "team.members.list": {
+   "method": "GET",
+   "path": "/v1/members",
+   "server": "management"
+  },
+  "team.members.remove": {
+   "method": "DELETE",
+   "path": "/v1/members/{user_id}",
+   "server": "management"
+  },
+  "team.members.transfer_ownership": {
+   "method": "POST",
+   "path": "/v1/members/{user_id}/transfer-ownership",
+   "server": "management"
+  },
+  "team.members.update": {
+   "method": "PATCH",
+   "path": "/v1/members/{user_id}",
+   "server": "management"
+  },
+  "team.settings.get": {
+   "method": "GET",
+   "path": "/v1/team/settings",
+   "server": "management"
+  },
+  "team.settings.update": {
+   "method": "PATCH",
+   "path": "/v1/team/settings",
+   "server": "management"
+  },
+  "users.ban": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/users/{user_id}/ban",
+   "server": "management"
+  },
+  "users.batch": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/users/batch",
+   "server": "management"
+  },
+  "users.counts": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/users/counts",
+   "server": "management"
+  },
+  "users.create": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/users",
+   "server": "management"
+  },
+  "users.delete": {
+   "method": "DELETE",
+   "path": "/v1/applications/{app_id}/users/{user_id}",
+   "server": "management"
+  },
+  "users.export": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/users/export",
+   "server": "management"
+  },
+  "users.export_personal_data": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/users/{user_id}/export",
+   "server": "management"
+  },
+  "users.get": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/users/{user_id}",
+   "server": "management"
+  },
+  "users.labels.set": {
+   "method": "PUT",
+   "path": "/v1/applications/{app_id}/users/{user_id}/labels",
+   "server": "management"
+  },
+  "users.list": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/users",
+   "server": "management"
+  },
+  "users.lock": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/users/{user_id}/lock",
+   "server": "management"
+  },
+  "users.passkeys.delete": {
+   "method": "DELETE",
+   "path": "/v1/applications/{app_id}/users/{user_id}/passkeys/{passkey_id}",
+   "server": "management"
+  },
+  "users.passkeys.list": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/users/{user_id}/passkeys",
+   "server": "management"
+  },
+  "users.password_reset": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/users/{user_id}/password_reset",
+   "server": "management"
+  },
+  "users.search": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/users/search",
+   "server": "management"
+  },
+  "users.sessions.list": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/users/{user_id}/sessions",
+   "server": "management"
+  },
+  "users.sessions.revoke": {
+   "method": "DELETE",
+   "path": "/v1/applications/{app_id}/users/{user_id}/sessions/{session_id}",
+   "server": "management"
+  },
+  "users.sessions.revoke_all": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/users/{user_id}/sessions/revoke",
+   "server": "management"
+  },
+  "users.unban": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/users/{user_id}/unban",
+   "server": "management"
+  },
+  "users.update": {
+   "method": "PATCH",
+   "path": "/v1/applications/{app_id}/users/{user_id}",
+   "server": "management"
+  },
+  "webhooks.create": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/webhooks",
+   "server": "management"
+  },
+  "webhooks.delete": {
+   "method": "DELETE",
+   "path": "/v1/applications/{app_id}/webhooks/{endpoint_id}",
+   "server": "management"
+  },
+  "webhooks.list": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/webhooks",
+   "server": "management"
+  },
+  "webhooks.list_deliveries": {
+   "method": "GET",
+   "path": "/v1/applications/{app_id}/webhooks/{endpoint_id}/deliveries",
+   "server": "management"
+  },
+  "webhooks.resend_delivery": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/webhooks/{endpoint_id}/deliveries/{delivery_id}/resend",
+   "server": "management"
+  }
+ }
+}

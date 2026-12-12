@@ -1,6 +1,5 @@
 use crate::error::{Error, ErrorEnvelope};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
 
 /// Performs an HTTP request and returns the raw response body on success, or an [`Error`]
 /// built from the `{"error": {...}}` envelope (or a locally synthesized one) on failure.
@@ -56,68 +55,24 @@ async fn request_bytes(
     })
 }
 
-/// POSTs a JSON body and decodes a JSON response.
-pub(crate) async fn post_json<B, T>(
-    http: &reqwest::Client,
-    url: &str,
-    headers: &[(&'static str, String)],
-    body: &B,
-) -> Result<T, Error>
-where
-    B: Serialize,
-    T: DeserializeOwned,
-{
-    let encoded = serde_json::to_vec(body)
-        .map_err(|e| Error::local("invalid_request", format!("could not encode request body: {e}")))?;
-    let bytes = request_bytes(http, reqwest::Method::POST, url, headers, Some(encoded)).await?;
-    decode(&bytes)
-}
 
-/// POSTs a JSON body and discards the response body (for 204 No Content endpoints).
-pub(crate) async fn post_json_no_content<B>(
-    http: &reqwest::Client,
-    url: &str,
-    headers: &[(&'static str, String)],
-    body: &B,
-) -> Result<(), Error>
-where
-    B: Serialize,
-{
-    let encoded = serde_json::to_vec(body)
-        .map_err(|e| Error::local("invalid_request", format!("could not encode request body: {e}")))?;
-    request_bytes(http, reqwest::Method::POST, url, headers, Some(encoded)).await?;
-    Ok(())
-}
 
-/// GETs and decodes a JSON response.
-pub(crate) async fn get_json<T>(
-    http: &reqwest::Client,
-    url: &str,
-    headers: &[(&'static str, String)],
-) -> Result<T, Error>
-where
-    T: DeserializeOwned,
-{
-    let bytes = request_bytes(http, reqwest::Method::GET, url, headers, None).await?;
-    decode(&bytes)
-}
 
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     serde_json::from_slice(bytes)
         .map_err(|e| Error::local("invalid_response", format!("could not decode response: {e}")))
 }
 
-/// Sends a request with an optional JSON body and decodes a JSON response.
-pub(crate) async fn call_json<T>(
+
+
+/// Sends a request with an optional JSON body and returns the raw answer body.
+pub(crate) async fn call_bytes(
     http: &reqwest::Client,
     method: reqwest::Method,
     url: &str,
     headers: &[(&'static str, String)],
     body: Option<&serde_json::Value>,
-) -> Result<T, Error>
-where
-    T: DeserializeOwned,
-{
+) -> Result<Vec<u8>, Error> {
     let encoded = match body {
         Some(b) => Some(
             serde_json::to_vec(b)
@@ -125,25 +80,23 @@ where
         ),
         None => None,
     };
-    let bytes = request_bytes(http, method, url, headers, encoded).await?;
-    decode(&bytes)
+    request_bytes(http, method, url, headers, encoded).await
 }
 
-/// Sends a request with an optional JSON body and discards the response body.
-pub(crate) async fn call_no_content(
-    http: &reqwest::Client,
-    method: reqwest::Method,
-    url: &str,
-    headers: &[(&'static str, String)],
-    body: Option<&serde_json::Value>,
-) -> Result<(), Error> {
-    let encoded = match body {
-        Some(b) => Some(
-            serde_json::to_vec(b)
-                .map_err(|e| Error::local("invalid_request", format!("could not encode request body: {e}")))?,
-        ),
-        None => None,
-    };
-    request_bytes(http, method, url, headers, encoded).await?;
-    Ok(())
+/// Decodes an answer body: `None` when it is empty (`204`), else its JSON.
+pub(crate) fn decode_optional(bytes: &[u8]) -> Result<Option<serde_json::Value>, Error> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    decode(bytes).map(Some)
+}
+
+/// Decodes a JSON answer body.
+pub(crate) fn decode_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
+    decode(bytes)
+}
+
+/// An HTTP method by name.
+pub(crate) fn method_of(name: &str) -> reqwest::Method {
+    reqwest::Method::from_bytes(name.as_bytes()).unwrap_or(reqwest::Method::GET)
 }

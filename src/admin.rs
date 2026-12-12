@@ -2,12 +2,14 @@
 //! (`sk_live_...`, one application) or an organization API key (`fk_live_...`, all applications).
 //! Use it only on the server.
 
+use crate::discovery::{self, Discovery, DiscoveryDocument, RequestOptions, Trust};
 use crate::error::Error;
-use crate::transport::{call_json, call_no_content, get_json, post_json};
+use crate::transport::{call_bytes, decode_json, decode_optional, method_of};
 use crate::types::{CountryRestriction, Labels, Passkey, User};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The default host for the management API.
 pub const ADMIN_BASE_URL: &str = "https://api.foxlogin.app";
@@ -37,17 +39,37 @@ pub struct Application {
 pub struct AdminClientBuilder {
     api_key: String,
     base_url: Option<String>,
+    discovery_url: Option<String>,
+    allowed_hosts: Vec<String>,
     http_client: Option<reqwest::Client>,
 }
 
 impl AdminClientBuilder {
     fn new(api_key: impl Into<String>) -> Self {
-        Self { api_key: api_key.into(), base_url: None, http_client: None }
+        Self { api_key: api_key.into(), base_url: None, discovery_url: None, allowed_hosts: Vec::new(), http_client: None }
     }
 
-    /// Overrides the management API host. Used for tests and self-hosting.
+    /// Overrides the management API host the client starts from (the discovery document is
+    /// fetched there, and it is the host used until one is). Used for tests and self-hosting;
+    /// its host is trusted in the document.
     pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = Some(base_url.into());
+        self
+    }
+
+    /// Where the discovery document is fetched: a base URL (`/.well-known/foxlogin-configuration`
+    /// is appended) or the full URL of the document. Default: the base URL.
+    pub fn discovery_url(mut self, url: impl Into<String>) -> Self {
+        self.discovery_url = Some(url.into());
+        self
+    }
+
+    /// Lets the discovery document name a host outside `foxlogin.app`: `"api.example.com"`
+    /// (https, also names under it) or `"http://localhost"` (plain http only for `localhost` and
+    /// `127.0.0.1`, and only when named with `http://`). A document naming any other host is
+    /// not used.
+    pub fn allowed_host(mut self, entry: impl Into<String>) -> Self {
+        self.allowed_hosts.push(entry.into());
         self
     }
 
@@ -66,9 +88,21 @@ impl AdminClientBuilder {
                 "Use a secret key (sk_live_…) or an organization API key (fk_live_…).",
             ));
         }
+        let mut trust = Trust::default();
+        if let Some(url) = &self.base_url {
+            trust.allow(url);
+        }
+        if let Some(url) = &self.discovery_url {
+            trust.allow(url);
+        }
+        for entry in &self.allowed_hosts {
+            trust.allow(entry);
+        }
         let base = self.base_url.unwrap_or_else(|| ADMIN_BASE_URL.to_string());
         let base = base.trim_end_matches('/').to_string();
-        Ok(AdminClient { base, key: self.api_key, http: self.http_client.unwrap_or_default() })
+        let http = self.http_client.unwrap_or_default();
+        let discovery = Discovery::new(discovery::document_url(self.discovery_url.as_deref().unwrap_or(&base)), http.clone(), trust);
+        Ok(AdminClient { base, key: self.api_key, http, discovery })
     }
 }
 
@@ -80,6 +114,7 @@ pub struct AdminClient {
     base: String,
     key: String,
     http: reqwest::Client,
+    discovery: Discovery,
 }
 
 impl AdminClient {
@@ -99,19 +134,79 @@ impl AdminClient {
         [("Authorization", format!("Bearer {}", self.key))]
     }
 
+    /// The discovery document in use (fetched now if none is held yet). `None` when none could
+    /// be fetched; the client then uses its built-in host and paths.
+    pub async fn discovery_document(&self) -> Option<DiscoveryDocument> {
+        self.discovery.current().await.map(|d| (*d).clone())
+    }
+
+    /// Fetches the discovery document now (revalidating the held copy with its `ETag`) and
+    /// returns the document in use afterwards.
+    pub async fn refresh_discovery(&self) -> Option<DiscoveryDocument> {
+        self.discovery.refresh(false).await;
+        self.discovery.peek().map(|d| (*d).clone())
+    }
+
+    /// The Management API host: the document's `management_api`, else the configured base URL.
+    fn host_of(&self, doc: Option<&Arc<DiscoveryDocument>>) -> String {
+        doc.map(|d| d.management_api.clone()).unwrap_or_else(|| self.base.clone())
+    }
+
+    /// Method and full URL of a management operation.
+    async fn url(&self, name: &str, params: &[(&str, &str)]) -> Result<(reqwest::Method, String), Error> {
+        let doc = self.discovery.current().await;
+        let (op, path) = discovery::resolve(doc.as_deref(), name, params)?;
+        Ok((method_of(&op.method), format!("{}{path}", self.host_of(doc.as_ref()))))
+    }
+
+    async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        params: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<T, Error> {
+        let (method, url) = self.url(name, params).await?;
+        decode_json(&call_bytes(&self.http, method, &url, &self.headers(), body).await?)
+    }
+
+    /// Sends any operation of the discovery document by its `operationId`
+    /// (`"users.sessions.revoke_all"`, `"webhooks.list"`, …), also operations newer than this
+    /// SDK, with the key as Bearer token. Returns the JSON answer, `None` for an empty one
+    /// (`204`). Errors: `unknown_operation`, `operation_not_callable` (an operation of another
+    /// server than the Management API), `invalid_request` (a missing path parameter), and every
+    /// error the server answers.
+    ///
+    /// ```no_run
+    /// # async fn run(admin: &foxlogin::AdminClient) -> Result<(), foxlogin::Error> {
+    /// let sessions = admin
+    ///     .request("users.sessions.list", foxlogin::RequestOptions::new().param("app_id", "app_1").param("user_id", "usr_eu_1"))
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn request(&self, operation: &str, options: RequestOptions) -> Result<Option<serde_json::Value>, Error> {
+        let doc = self.discovery.current().await;
+        let (op, path) = discovery::resolve(doc.as_deref(), operation, &options.param_refs())?;
+        if op.server != "management" {
+            return Err(discovery::not_callable(operation, &op.server, "the management client"));
+        }
+        let url = discovery::with_query(&format!("{}{path}", self.host_of(doc.as_ref())), &options.query)?;
+        let bytes = call_bytes(&self.http, method_of(&op.method), &url, &self.headers(), options.body.as_ref()).await?;
+        decode_optional(&bytes)
+    }
+
     /// Creates a new application.
     pub async fn create_application(&self, input: CreateApplicationInput) -> Result<Application, Error> {
-        post_json(
-            &self.http,
-            &format!("{}/v1/applications", self.base),
-            &self.headers(),
-            &json!({
+        self.call(
+            op!("applications.create"),
+            &[],
+            Some(&json!({
                 "name": input.name,
                 "region": input.region,
                 "sector": input.sector,
                 "user_countries": input.user_countries,
                 "country_restriction": input.country_restriction,
-            }),
+            })),
         )
         .await
     }
@@ -123,54 +218,40 @@ impl AdminClient {
         struct Listing {
             data: Vec<Application>,
         }
-        let listing: Listing = get_json(&self.http, &format!("{}/v1/applications", self.base), &self.headers()).await?;
+        let listing: Listing = self.call(op!("applications.list"), &[], None).await?;
         Ok(listing.data)
     }
 
     /// Fetches one application by id.
     pub async fn get_application(&self, app_id: &str) -> Result<Application, Error> {
-        get_json(&self.http, &format!("{}/v1/applications/{}", self.base, encode_path(app_id)), &self.headers()).await
+        self.call(op!("applications.get"), &[("app_id", app_id)], None).await
     }
 
     /// Creates a user directly (no verification email). On a duplicate email, returns an
     /// [`Error`] with `code == "email_exists"` and `details["user_id"]` set to the existing
     /// user's id.
     pub async fn create_user(&self, app_id: &str, input: CreateUserInput) -> Result<User, Error> {
-        post_json(
-            &self.http,
-            &format!("{}/v1/applications/{}/users", self.base, encode_path(app_id)),
-            &self.headers(),
-            &json!({
-                "email": input.email,
-                "country": input.country,
-                "name": input.name,
-                "labels": input.labels,
-                "password": input.password,
-                "email_verified": input.email_verified,
-            }),
-        )
-        .await
+        let body = json!({
+            "email": input.email,
+            "country": input.country,
+            "name": input.name,
+            "labels": input.labels,
+            "password": input.password,
+            "email_verified": input.email_verified,
+        });
+        self.call(op!("users.create"), &[("app_id", app_id)], Some(&body)).await
     }
 
     /// Fetches one user by id.
     pub async fn get_user(&self, app_id: &str, user_id: &str) -> Result<User, Error> {
-        get_json(
-            &self.http,
-            &format!("{}/v1/applications/{}/users/{}", self.base, encode_path(app_id), encode_path(user_id)),
-            &self.headers(),
-        )
-        .await
-    }
-
-    fn app_url(&self, app_id: &str, rest: &str) -> String {
-        format!("{}/v1/applications/{}{rest}", self.base, encode_path(app_id))
+        self.call(op!("users.get"), &[("app_id", app_id), ("user_id", user_id)], None).await
     }
 
     /// Fetches up to 100 users by id in one call, across regions. Ids that belong to no user of
     /// the application are in `not_found`; `partial` is true when a region could not be asked
     /// (`regions_unavailable`).
     pub async fn batch_users(&self, app_id: &str, ids: &[&str]) -> Result<UserBatch, Error> {
-        post_json(&self.http, &self.app_url(app_id, "/users/batch"), &self.headers(), &json!({ "ids": ids })).await
+        self.call(op!("users.batch"), &[("app_id", app_id)], Some(&json!({ "ids": ids }))).await
     }
 
     /// The passkeys of a user.
@@ -181,14 +262,15 @@ impl AdminClient {
             data: Vec<Passkey>,
         }
         let listing: Listing =
-            get_json(&self.http, &self.app_url(app_id, &format!("/users/{}/passkeys", encode_path(user_id))), &self.headers()).await?;
+            self.call(op!("users.passkeys.list"), &[("app_id", app_id), ("user_id", user_id)], None).await?;
         Ok(listing.data)
     }
 
     /// Removes a passkey of a user.
     pub async fn delete_user_passkey(&self, app_id: &str, user_id: &str, passkey_id: &str) -> Result<(), Error> {
-        let path = format!("/users/{}/passkeys/{}", encode_path(user_id), encode_path(passkey_id));
-        call_no_content(&self.http, reqwest::Method::DELETE, &self.app_url(app_id, &path), &self.headers(), None).await
+        let params = [("app_id", app_id), ("user_id", user_id), ("passkey_id", passkey_id)];
+        let (method, url) = self.url(op!("users.passkeys.delete"), &params).await?;
+        call_bytes(&self.http, method, &url, &self.headers(), None).await.map(|_| ())
     }
 
     /// Invites one person; Fox Login emails the link.
@@ -200,7 +282,7 @@ impl AdminClient {
         set_opt(&mut body, "redirect_url", input.redirect_url);
         set_opt(&mut body, "expires_in_days", input.expires_in_days);
         set_opt(&mut body, "inviter_name", input.inviter_name);
-        post_json(&self.http, &self.app_url(app_id, "/invitations"), &self.headers(), &body).await
+        self.call(op!("invitations.create"), &[("app_id", app_id)], Some(&body)).await
     }
 
     /// Invites many addresses with the same settings. One address failing does not fail the
@@ -211,13 +293,13 @@ impl AdminClient {
         set_opt(&mut body, "redirect_url", input.redirect_url);
         set_opt(&mut body, "expires_in_days", input.expires_in_days);
         set_opt(&mut body, "inviter_name", input.inviter_name);
-        post_json(&self.http, &self.app_url(app_id, "/invitations/bulk"), &self.headers(), &body).await
+        self.call(op!("invitations.create_bulk"), &[("app_id", app_id)], Some(&body)).await
     }
 
     /// Lists the application's invitations, newest first.
     pub async fn list_invitations(&self, app_id: &str, input: ListInvitationsInput) -> Result<InvitationList, Error> {
-        let mut url = reqwest::Url::parse(&self.app_url(app_id, "/invitations"))
-            .map_err(|e| Error::local("invalid_url", format!("not a URL: {e}")))?;
+        let (method, url) = self.url(op!("invitations.list"), &[("app_id", app_id)]).await?;
+        let mut url = reqwest::Url::parse(&url).map_err(|e| Error::local("invalid_url", format!("not a URL: {e}")))?;
         {
             let mut q = url.query_pairs_mut();
             if let Some(status) = &input.status {
@@ -237,24 +319,22 @@ impl AdminClient {
         if url.ends_with('?') {
             url.pop();
         }
-        get_json(&self.http, &url, &self.headers()).await
+        decode_json(&call_bytes(&self.http, method, &url, &self.headers(), None).await?)
     }
 
     /// Fetches one invitation.
     pub async fn get_invitation(&self, app_id: &str, invitation_id: &str) -> Result<UserInvitation, Error> {
-        get_json(&self.http, &self.app_url(app_id, &format!("/invitations/{}", encode_path(invitation_id))), &self.headers()).await
+        self.call(op!("invitations.get"), &[("app_id", app_id), ("invitation_id", invitation_id)], None).await
     }
 
     /// Revokes a pending invitation: its link stops working.
     pub async fn revoke_invitation(&self, app_id: &str, invitation_id: &str) -> Result<UserInvitation, Error> {
-        let url = self.app_url(app_id, &format!("/invitations/{}/revoke", encode_path(invitation_id)));
-        call_json(&self.http, reqwest::Method::POST, &url, &self.headers(), None).await
+        self.call(op!("invitations.revoke"), &[("app_id", app_id), ("invitation_id", invitation_id)], None).await
     }
 
     /// Sends the invitation email again.
     pub async fn resend_invitation(&self, app_id: &str, invitation_id: &str) -> Result<UserInvitation, Error> {
-        let url = self.app_url(app_id, &format!("/invitations/{}/resend", encode_path(invitation_id)));
-        call_json(&self.http, reqwest::Method::POST, &url, &self.headers(), None).await
+        self.call(op!("invitations.resend"), &[("app_id", app_id), ("invitation_id", invitation_id)], None).await
     }
 
     /// The social login providers of an application and their state.
@@ -264,13 +344,13 @@ impl AdminClient {
             #[serde(default)]
             data: Vec<Provider>,
         }
-        let listing: Listing = get_json(&self.http, &self.app_url(app_id, "/providers"), &self.headers()).await?;
+        let listing: Listing = self.call(op!("applications.providers.list"), &[("app_id", app_id)], None).await?;
         Ok(listing.data)
     }
 
     /// One provider: `"google"`, `"microsoft"`, `"github"` or `"apple"`.
     pub async fn get_provider(&self, app_id: &str, provider: &str) -> Result<Provider, Error> {
-        get_json(&self.http, &self.app_url(app_id, &format!("/providers/{}", encode_path(provider))), &self.headers()).await
+        self.call(op!("applications.providers.get"), &[("app_id", app_id), ("provider", provider)], None).await
     }
 
     /// Turns a provider on or off and sets its mode (`"platform"`: Fox Login's own app,
@@ -289,8 +369,7 @@ impl AdminClient {
             set_opt(&mut creds, "private_key", c.private_key);
             body["credentials"] = creds;
         }
-        let url = self.app_url(app_id, &format!("/providers/{}", encode_path(provider)));
-        call_json(&self.http, reqwest::Method::PUT, &url, &self.headers(), Some(&body)).await
+        self.call(op!("applications.providers.set"), &[("app_id", app_id), ("provider", provider)], Some(&body)).await
     }
 }
 
@@ -298,19 +377,6 @@ fn set_opt<T: Serialize>(body: &mut serde_json::Value, key: &str, value: Option<
     if let Some(v) = value {
         body[key] = json!(v);
     }
-}
-
-/// Percent-encodes a URL path segment (just enough to safely embed an application or user id),
-/// without pulling in the `percent-encoding` crate for one function.
-fn encode_path(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
-            _ => out.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    out
 }
 
 /// The payload for [`AdminClient::create_application`].
