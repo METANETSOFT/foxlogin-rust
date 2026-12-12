@@ -2,6 +2,37 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.11.0-beta.1] - 2026-12-12
+
+Pre-release. SDK contract 0.11: hosts and paths come from the discovery document.
+
+### Added
+
+- The client, the management client and token verification read hosts and paths from
+  `/.well-known/foxlogin-configuration`: region hosts, the Management API, key sets
+  (`jwks_uris`), issuer, and each operation's method and path. A region or path added to the
+  document is used without an SDK update. The copy is kept for `max-age`, revalidated with its
+  ETag, and stored in the client's session storage; if discovery is down the last good copy
+  and then the built-ins are used. Discovery failing never fails a sign-in.
+- Only `https` hosts under `foxlogin.app` are accepted from the document; other hosts make the
+  document refused (the previous copy stays). `allowed_host` trusts more hosts; `http` only for
+  `localhost`/`127.0.0.1` named with `http://`.
+- `Client::request` / `AdminClient::request` call any operation by its id with
+  `RequestOptions` (path parameters, query, body); `Client::operation_url` builds an
+  operation's URL. `discovery_document()` and `refresh_discovery()` on both clients.
+  New errors: `unknown_operation`, `operation_not_callable`.
+- `ClientBuilder` / `AdminClientBuilder`: `discovery_url`, `allowed_host`.
+- `VerifyOptions::discovery_url`, `allowed_host`, `issuer`; `JwksKeySource::discovered`.
+  Verification fetches every key set in `jwks_uris` and accepts the key from any of them; an
+  unknown `kid` refreshes the document first.
+
+### Changed
+
+- New accounts are not created in a region whose `status` is not `active`; such sign-ups go
+  to the entry host.
+- The Management API host is the document's `management_api` once a copy is held (the
+  configured `base_url` is where the document is read).
+
 ## [0.10.0-beta.1] - 2026-12-10
 
 Pre-release. This release brings the JavaScript SDK's 0.10 contract to Rust.

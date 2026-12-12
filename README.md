@@ -13,7 +13,7 @@ or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-foxlogin = "0.10.0-beta.1"
+foxlogin = "0.11.0-beta.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -444,6 +444,57 @@ admin.update_provider("app_123", "github", foxlogin::UpdateProviderInput {
     }),
 }).await?;
 ```
+
+## Hosts and paths (discovery)
+
+The SDK does not keep server addresses in code. It reads them from the discovery document,
+`GET https://api.foxlogin.app/.well-known/foxlogin-configuration`: the region hosts, the
+Management API, the callback, the key sets (`jwks_uris`), the issuer and every operation's
+method and path. A region or a path added there is used by apps that never update the SDK.
+
+- The document is fetched on the first call and kept for its `max-age` (5 minutes by default).
+  After that it is revalidated with `If-None-Match`; a `304` keeps the copy. The client also
+  keeps the copy in its session storage, so an app that restarts while discovery is down
+  still has it.
+- If discovery cannot be reached, the last good copy is used, and without one the built-ins
+  (`https://<region>.auth.foxlogin.app`, `https://api.foxlogin.app`, the SDK's own paths).
+  A failed fetch is retried after 30 seconds. Discovery failing never fails a sign-in.
+- Only `https` hosts under `foxlogin.app` are accepted. A document naming any other host is
+  refused and the previous copy stays in use. Hosts you set yourself (`base_url`,
+  `region_host`, `discovery_url`) are trusted, and `allowed_host` adds more. Plain `http` is
+  accepted only for `localhost` and `127.0.0.1`, and only when you name it with `http://`.
+
+```rust
+let client = foxlogin::Client::builder("pk_live_eu_...")
+    .discovery_url("https://api.foxlogin.app")      // where the document is read (default)
+    .allowed_host("auth.example.com")               // a host outside foxlogin.app you trust
+    .build()?;
+
+// Any operation of the document, also ones this SDK has no method for yet.
+let answer = client
+    .request("client.passkeys.update", foxlogin::RequestOptions::new()
+        .param("passkey_id", "pk_1")
+        .body(serde_json::json!({ "name": "Laptop" })))
+    .await?;                                        // Option<serde_json::Value>, None for 204
+let url = client.operation_url("hosted.sign_in", foxlogin::RequestOptions::new()).await?;
+let doc = client.discovery_document().await;        // the copy in use, if any
+client.refresh_discovery().await?;                  // fetch now
+```
+
+`request` sends the publishable key, and the access token at the account's region once signed
+in. `AdminClient::request` does the same for Management API operations with the secret key.
+An operation not in the document (or the built-ins) answers `unknown_operation`; one the
+client cannot call (e.g. a Management operation from `Client`) answers
+`operation_not_callable`; a missing path parameter answers `invalid_request`.
+
+Every typed method goes through the same table, so a moved path is followed. The URL builders
+that do not wait (`google_sign_in_url`, `oauth_sign_in_url`, `hosted_sign_in_url`) use the copy
+already held, else the built-ins.
+
+Token verification reads the key sets from `jwks_uris` (all of them, so a token from any region
+verifies) and the expected issuer from `issuer`. An unknown key id refreshes the document
+before the key sets are fetched again. `VerifyOptions::discovery_url`, `allowed_host` and
+`issuer` set these; `VerifyOptions::jwks_url` uses that one key set without discovery.
 
 ## Errors
 
