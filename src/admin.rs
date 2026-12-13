@@ -11,6 +11,12 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+/// The name of [`FoxLoginServer`] in earlier versions; still works.
+pub type AdminClient = FoxLoginServer;
+
+/// The name of [`FoxLoginServerBuilder`] in earlier versions; still works.
+pub type AdminClientBuilder = FoxLoginServerBuilder;
+
 /// The default host for the management API.
 pub const ADMIN_BASE_URL: &str = "https://api.foxlogin.app";
 
@@ -35,8 +41,8 @@ pub struct Application {
     pub token_alg: Option<String>,
 }
 
-/// Builds an [`AdminClient`]. Created with [`AdminClient::builder`].
-pub struct AdminClientBuilder {
+/// Builds an [`FoxLoginServer`]. Created with [`FoxLoginServer::builder`].
+pub struct FoxLoginServerBuilder {
     api_key: String,
     base_url: Option<String>,
     discovery_url: Option<String>,
@@ -44,7 +50,7 @@ pub struct AdminClientBuilder {
     http_client: Option<reqwest::Client>,
 }
 
-impl AdminClientBuilder {
+impl FoxLoginServerBuilder {
     fn new(api_key: impl Into<String>) -> Self {
         Self { api_key: api_key.into(), base_url: None, discovery_url: None, allowed_hosts: Vec::new(), http_client: None }
     }
@@ -52,7 +58,7 @@ impl AdminClientBuilder {
     /// Overrides the management API host the client starts from (the discovery document is
     /// fetched there, and it is the host used until one is). Used for tests and self-hosting;
     /// its host is trusted in the document. Default: the `FOXLOGIN_BASE_URL` environment
-    /// variable when set (and no [`AdminClientBuilder::discovery_url`]), else
+    /// variable when set (and no [`FoxLoginServerBuilder::discovery_url`]), else
     /// `https://api.foxlogin.app`.
     pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = Some(base_url.into());
@@ -83,7 +89,7 @@ impl AdminClientBuilder {
 
     /// Builds the client. Fails with `invalid_api_key` if the key starts with neither `"sk_"`
     /// nor `"fk_"`.
-    pub fn build(self) -> Result<AdminClient, Error> {
+    pub fn build(self) -> Result<FoxLoginServer, Error> {
         if !(self.api_key.starts_with("sk_") || self.api_key.starts_with("fk_")) {
             return Err(Error::local(
                 "invalid_api_key",
@@ -111,7 +117,7 @@ impl AdminClientBuilder {
         let base = base.trim_end_matches('/').to_string();
         let http = self.http_client.unwrap_or_default();
         let discovery = Discovery::new(discovery::document_url(self.discovery_url.as_deref().unwrap_or(&base)), http.clone(), trust);
-        Ok(AdminClient { base, key: self.api_key, http, discovery })
+        Ok(FoxLoginServer { base, key: self.api_key, http, discovery })
     }
 }
 
@@ -119,22 +125,25 @@ impl AdminClientBuilder {
 /// application, or an organization API key (`fk_live_...`) for all applications. Creating
 /// applications needs an organization key. Keep the key on the server; never ship it to a
 /// client.
-pub struct AdminClient {
+///
+/// `FoxLoginServer` is the primary name (in [`crate::server`]); [`AdminClient`] is the name of
+/// earlier versions and stays as an alias.
+pub struct FoxLoginServer {
     base: String,
     key: String,
     http: reqwest::Client,
     discovery: Discovery,
 }
 
-impl AdminClient {
+impl FoxLoginServer {
     /// Starts building an admin client with a secret key (`sk_live_...`) or an organization API
     /// key (`fk_live_...`).
-    pub fn builder(api_key: impl Into<String>) -> AdminClientBuilder {
-        AdminClientBuilder::new(api_key)
+    pub fn builder(api_key: impl Into<String>) -> FoxLoginServerBuilder {
+        FoxLoginServerBuilder::new(api_key)
     }
 
     /// Creates the client with default settings. Equivalent to
-    /// `AdminClient::builder(key).build()`.
+    /// `FoxLoginServer::builder(key).build()`.
     pub fn new(api_key: impl Into<String>) -> Result<Self, Error> {
         Self::builder(api_key).build()
     }
@@ -186,7 +195,7 @@ impl AdminClient {
     /// error the server answers.
     ///
     /// ```no_run
-    /// # async fn run(admin: &foxlogin::AdminClient) -> Result<(), foxlogin::Error> {
+    /// # async fn run(admin: &foxlogin::FoxLoginServer) -> Result<(), foxlogin::Error> {
     /// let sessions = admin
     ///     .request("users.sessions.list", foxlogin::RequestOptions::new().param("app_id", "app_1").param("user_id", "usr_eu_1"))
     ///     .await?;
@@ -223,7 +232,7 @@ impl AdminClient {
     /// else the API answers `400 username_field_off`.
     ///
     /// ```no_run
-    /// # async fn run(admin: &foxlogin::AdminClient) -> Result<(), foxlogin::Error> {
+    /// # async fn run(admin: &foxlogin::FoxLoginServer) -> Result<(), foxlogin::Error> {
     /// admin
     ///     .update_application("app_123", foxlogin::UpdateApplicationInput {
     ///         sign_in: Some(foxlogin::UpdateSignInSettings { username: Some(true) }),
@@ -431,7 +440,7 @@ fn set_opt<T: Serialize>(body: &mut serde_json::Value, key: &str, value: Option<
     }
 }
 
-/// The payload for [`AdminClient::create_application`].
+/// The payload for [`FoxLoginServer::create_application`].
 #[derive(Debug, Clone, Default)]
 pub struct CreateApplicationInput {
     pub name: String,
@@ -444,7 +453,7 @@ pub struct CreateApplicationInput {
     pub token_alg: Option<String>,
 }
 
-/// The payload for [`AdminClient::update_application`]: only the fields set are sent.
+/// The payload for [`FoxLoginServer::update_application`]: only the fields set are sent.
 #[derive(Debug, Clone, Default)]
 pub struct UpdateApplicationInput {
     pub sign_in: Option<UpdateSignInSettings>,
@@ -457,7 +466,7 @@ pub struct UpdateSignInSettings {
     pub username: Option<bool>,
 }
 
-/// The answer of [`AdminClient::verify_token`] for a valid token.
+/// The answer of [`FoxLoginServer::verify_token`] for a valid token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenVerification {
     pub valid: bool,
@@ -468,13 +477,13 @@ pub struct TokenVerification {
     pub claims: serde_json::Value,
 }
 
-/// The answer of [`AdminClient::organization_claim_link`].
+/// The answer of [`FoxLoginServer::organization_claim_link`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimLink {
     pub claim_url: String,
 }
 
-/// The payload for [`AdminClient::create_user`].
+/// The payload for [`FoxLoginServer::create_user`].
 #[derive(Debug, Clone, Default)]
 pub struct CreateUserInput {
     pub email: String,
@@ -485,7 +494,7 @@ pub struct CreateUserInput {
     pub email_verified: bool,
 }
 
-/// The answer of [`AdminClient::batch_users`].
+/// The answer of [`FoxLoginServer::batch_users`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserBatch {
     #[serde(default)]
@@ -539,7 +548,7 @@ pub struct UserInvitation {
     pub user_id: Option<String>,
 }
 
-/// The payload for [`AdminClient::create_invitation`]. Only `email` and `country` are
+/// The payload for [`FoxLoginServer::create_invitation`]. Only `email` and `country` are
 /// required.
 #[derive(Debug, Clone, Default)]
 pub struct CreateInvitationInput {
@@ -554,7 +563,7 @@ pub struct CreateInvitationInput {
     pub inviter_name: Option<String>,
 }
 
-/// The payload for [`AdminClient::bulk_invitations`].
+/// The payload for [`FoxLoginServer::bulk_invitations`].
 #[derive(Debug, Clone, Default)]
 pub struct BulkInvitationsInput {
     pub emails: Vec<String>,
@@ -587,7 +596,7 @@ pub struct BulkInvitationItem {
     pub error: Option<BulkInvitationError>,
 }
 
-/// The answer of [`AdminClient::bulk_invitations`].
+/// The answer of [`FoxLoginServer::bulk_invitations`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BulkInvitationsResult {
     #[serde(default)]
@@ -598,7 +607,7 @@ pub struct BulkInvitationsResult {
     pub failed: i64,
 }
 
-/// Filters for [`AdminClient::list_invitations`]. All optional.
+/// Filters for [`FoxLoginServer::list_invitations`]. All optional.
 #[derive(Debug, Clone, Default)]
 pub struct ListInvitationsInput {
     /// `"pending"`, `"accepted"`, `"revoked"` or `"expired"`.
@@ -662,7 +671,7 @@ pub struct ProviderCredentials {
     pub private_key: Option<String>,
 }
 
-/// The payload for [`AdminClient::update_provider`]. `None` leaves a value as it is.
+/// The payload for [`FoxLoginServer::update_provider`]. `None` leaves a value as it is.
 #[derive(Debug, Clone, Default)]
 pub struct UpdateProviderInput {
     pub enabled: Option<bool>,

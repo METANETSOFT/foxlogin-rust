@@ -22,8 +22,64 @@ foxlogin = "0.11.0-beta.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
-All three parts (`client`, `server`, `admin`) are enabled by default; disable the ones you
-don't need with `default-features = false, features = [...]`.
+The default features (`client`, `server`, `admin`) turn everything on; pick only what you need
+with `default-features = false, features = [...]` (see below).
+
+## Two entry points: frontend and server
+
+| Import | Runs in | Key | What it has |
+|---|---|---|---|
+| `foxlogin::frontend` (feature `frontend`) | the user's app (desktop, mobile, CLI, WASM) | publishable `pk_live_…` | `FoxLoginFrontend`: config, sign-up (one call and in steps), password and email-code sign-in, password reset, second step with a code (`verify_mfa`), tokens and refresh, profile, sign-out, locate / availability / IP check, discovery and `request` |
+| `foxlogin::frontend::<feature>` (one cargo feature each) | the user's app | publishable | one feature each, see below |
+| `foxlogin::server` (feature `server`) | your backend only | secret `sk_live_…` / organization `fk_live_…` | `FoxLoginServer` (Management API), `verify_token`, `require_fresh_auth` |
+
+Each feature is a module of functions that take the core client as their first argument, behind
+its own cargo feature. A feature that is not turned on is not compiled at all, so its code (and
+for `server`, the `jsonwebtoken` and `ml-dsa` dependencies) is not in your binary:
+
+| Module | Cargo feature | Functions |
+|---|---|---|
+| `foxlogin::frontend::social` | `social` | `google_sign_in_url`, `oauth_sign_in_url` (Microsoft, GitHub, Apple), `handle_redirect`, `exchange_google_code`, `complete_google_sign_up` |
+| `foxlogin::frontend::magic_link` | `magic-link` | `send_magic_link`, `handle_magic_link_redirect`, `sign_in_with_magic_link` |
+| `foxlogin::frontend::passkeys` | `passkeys` | `start_/finish_passkey_registration`, `list_passkeys`, `rename_passkey`, `delete_passkey`, `start_/finish_passkey_sign_in`, `start_/finish_passkey_mfa` |
+| `foxlogin::frontend::mfa` | `mfa` | `setup_totp`, `enable_totp`, `disable_totp`, `setup_sms_mfa`, `enable_sms_mfa`, `send_mfa_sms_code`, `send_sms_mfa_code`, `remove_sms_mfa`, `step_up` |
+| `foxlogin::frontend::sms` | `sms` | `send_sms_code`, `sign_in_with_sms` |
+| `foxlogin::frontend::hosted` | `hosted` | `hosted_sign_in_url`, `handle_hosted_redirect`, `exchange_hosted_code`, `hosted_sign_out_url` |
+| `foxlogin::frontend::invitations` | `invitations` | `lookup_invitation`, `accept_invitation` |
+
+```toml
+# An app that signs in with a password and Google, nothing else:
+foxlogin = { version = "0.11.0-beta.2", default-features = false, features = ["frontend", "social"] }
+# A backend:
+foxlogin = { version = "0.11.0-beta.2", default-features = false, features = ["server"] }
+```
+
+```rust,ignore
+// Frontend
+use foxlogin::frontend::{social, FoxLoginFrontend};
+
+let fox = FoxLoginFrontend::new("pk_live_eu_abc123")?;
+fox.sign_in_with_identifier("ece", "s3cret!").await?;
+let url = social::google_sign_in_url(&fox, "https://your.app/auth/callback", Some(&state), None);
+// on /auth/callback (social returns only; magic links: magic_link::handle_magic_link_redirect):
+let result = social::handle_redirect(&fox, &callback_url, Some(&state)).await?;
+```
+
+```rust,ignore
+// Backend
+use foxlogin::server::{verify_token, FoxLoginServer, VerifyOptions};
+
+let claims = verify_token(bearer, &VerifyOptions::new().application_id("app_123")).await?;
+let fox = FoxLoginServer::new(std::env::var("FOXLOGIN_SECRET_KEY").unwrap())?;
+let user = fox.get_user("app_123", &claims.sub).await?;
+```
+
+`foxlogin::Client` (feature `client`, on by default) stays: it is `FoxLoginFrontend` (reached
+through `Deref`) with every feature as a method, `client.list_passkeys()` instead of
+`passkeys::list_passkeys(&fox)`, and its `handle_redirect` handles both social returns and magic
+links. The examples below use it; each method has the same-named function in the module above.
+`AdminClient` is the same type as `FoxLoginServer`, and the crate-root re-exports
+(`foxlogin::verify_token`, `foxlogin::SignUpInput`, …) keep working.
 
 ## Client quick start
 
@@ -552,6 +608,10 @@ and `details`.
 source $HOME/.cargo/env
 cargo clippy --all-targets -- -D warnings
 cargo test
+# each entry point and feature unit also builds alone:
+cargo build --no-default-features --features frontend
+cargo build --no-default-features --features frontend,passkeys
+cargo build --no-default-features --features server
 ```
 
 Tests run every HTTP call against a local `axum` server bound to `127.0.0.1:0`, and verify

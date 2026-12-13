@@ -12,8 +12,21 @@ categories = ["authentication", "web-programming"]
 
 [features]
 default = ["client", "server", "admin"]
-client = []
-server = ["dep:jsonwebtoken", "dep:ml-dsa"]
+# Frontend entry point: the core end-user client (foxlogin::frontend::FoxLoginFrontend).
+frontend = []
+# Frontend feature units (foxlogin::frontend::<module>); each compiles only when turned on.
+social = ["frontend"]
+magic-link = ["frontend"]
+passkeys = ["frontend"]
+mfa = ["frontend"]
+sms = ["frontend"]
+hosted = ["frontend"]
+invitations = ["frontend"]
+# The all-in-one foxlogin::Client of earlier versions: the core plus every feature unit.
+client = ["frontend", "social", "magic-link", "passkeys", "mfa", "sms", "hosted", "invitations"]
+# Server entry point (foxlogin::server): FoxLoginServer (management API) and token verification.
+server = ["admin", "dep:jsonwebtoken", "dep:ml-dsa"]
+# The management API client alone (FoxLoginServer / AdminClient at the crate root).
 admin = []
 
 [dependencies]

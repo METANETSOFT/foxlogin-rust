@@ -71,7 +71,7 @@ pub fn is_valid_phone(phone: &str) -> bool {
 
 /// Usernames: 3 to 32 characters, ASCII letters, digits, `_`, `.` and `-`, no `@` (so a username
 /// never looks like an email). Surrounding spaces are ignored. Unique in the application,
-/// ignoring case: check with [`Client::check_availability`](crate::Client::check_availability).
+/// ignoring case: check with [`Client::check_availability`](crate::frontend::FoxLoginFrontend::check_availability).
 ///
 /// ```
 /// use foxlogin::is_valid_username;

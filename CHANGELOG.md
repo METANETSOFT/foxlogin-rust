@@ -6,6 +6,19 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Two entry points, frontend and server (SDK spec "Frontend and server split"):
+  - `foxlogin::frontend` (cargo feature `frontend`) with the core client `FoxLoginFrontend`
+    (and `FoxLoginFrontendBuilder`): config, sign-up (also in steps), password and email-code
+    sign-in, password reset, `verify_mfa` / `verify_mfa_with_factor`, tokens and refresh,
+    profile, sign-out, locate / availability / IP check, discovery and `request`.
+  - Feature modules of functions that take the core client, each behind its own cargo feature
+    so it is not compiled when not turned on: `frontend::social` (`social`),
+    `frontend::magic_link` (`magic-link`), `frontend::passkeys` (`passkeys`), `frontend::mfa`
+    (`mfa`), `frontend::sms` (`sms`), `frontend::hosted` (`hosted`), `frontend::invitations`
+    (`invitations`). `social::handle_redirect` handles social returns only; the new
+    `magic_link::handle_magic_link_redirect` handles magic links.
+  - `foxlogin::server` (cargo feature `server`) with `FoxLoginServer` (the management client,
+    `FoxLoginServerBuilder`), `verify_token`, `require_fresh_auth` and their types.
 - `FOXLOGIN_BASE_URL` environment variable (`foxlogin::BASE_URL_ENV`, `foxlogin::env_base_url()`):
   the deployment root where the discovery document is served (e.g.
   `https://api-staging.foxlogin.app`); trimmed, empty means unset, trailing `/` removed. When
@@ -14,6 +27,18 @@ All notable changes to this project are documented in this file.
   Management API base, and `verify_token` (`VerifyOptions::new()` / `JwksKeySource::default()`)
   reads the issuer and key sets from it. Its host is trusted by the host check. Precedence:
   explicit option > `FOXLOGIN_BASE_URL` > built-in hosts.
+
+### Changed
+
+- `AdminClient` / `AdminClientBuilder` are now type aliases of `FoxLoginServer` /
+  `FoxLoginServerBuilder` (same type; every existing call compiles unchanged).
+- `Client` is now built on the split: it wraps `FoxLoginFrontend` (reached through `Deref`, so
+  every core method works as before) and has every feature as a method that calls the feature
+  module. Its `handle_redirect` handles social returns and magic links as before; new
+  `Client::handle_magic_link_redirect`, `Client::frontend()`, `Client::into_frontend()`.
+- Cargo features: `client` now means the all-in-one client and turns on `frontend` and every
+  feature unit; `server` now also turns on `admin` (it is the server entry point). Defaults
+  (`client`, `server`, `admin`) are unchanged, as is everything they make available.
 
 ## [0.11.0-beta.2] - 2026-12-13
 

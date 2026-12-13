@@ -149,10 +149,10 @@ pub struct Session {
 /// [`Client::sign_in_with_sms`]): either the user is signed in, or a second factor is needed —
 /// nothing is stored for those cases.
 ///
-/// [`Client::sign_in`]: crate::Client::sign_in
-/// [`Client::verify_sign_up`]: crate::Client::verify_sign_up
-/// [`Client::sign_in_with_code`]: crate::Client::sign_in_with_code
-/// [`Client::confirm_password_reset`]: crate::Client::confirm_password_reset
+/// [`Client::sign_in`]: crate::frontend::FoxLoginFrontend::sign_in
+/// [`Client::verify_sign_up`]: crate::frontend::FoxLoginFrontend::verify_sign_up
+/// [`Client::sign_in_with_code`]: crate::frontend::FoxLoginFrontend::sign_in_with_code
+/// [`Client::confirm_password_reset`]: crate::frontend::FoxLoginFrontend::confirm_password_reset
 /// [`Client::sign_in_with_sms`]: crate::Client::sign_in_with_sms
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
@@ -160,7 +160,7 @@ pub enum SignInResult {
     /// The user is signed in; the session has been stored.
     SignedIn { user: User },
     /// The account has two-factor authentication on. Nothing was stored; call
-    /// [`Client::verify_mfa`](crate::Client::verify_mfa) with `mfa_token` and the user's code.
+    /// [`Client::verify_mfa`](crate::frontend::FoxLoginFrontend::verify_mfa) with `mfa_token` and the user's code.
     /// `factors` lists the second factors the user can use (`"totp"`, `"sms"`, `"passkey"`)
     /// when the server sends them; empty otherwise.
     MfaRequired { mfa_token: String, factors: Vec<String> },
@@ -229,7 +229,7 @@ pub struct TotpEnabled {
     pub user: Option<User>,
 }
 
-/// The answer of [`Client::check_ip`](crate::Client::check_ip): the visitor's IP country
+/// The answer of [`Client::check_ip`](crate::frontend::FoxLoginFrontend::check_ip): the visitor's IP country
 /// (`None` when unknown) and whether the application lets them sign up / sign in from there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpCheck {
@@ -242,8 +242,8 @@ pub struct IpCheck {
 /// `{"status": "code_sent"}`, returned by [`Client::send_sign_in_code`] and
 /// [`Client::start_password_reset`].
 ///
-/// [`Client::send_sign_in_code`]: crate::Client::send_sign_in_code
-/// [`Client::start_password_reset`]: crate::Client::start_password_reset
+/// [`Client::send_sign_in_code`]: crate::frontend::FoxLoginFrontend::send_sign_in_code
+/// [`Client::start_password_reset`]: crate::frontend::FoxLoginFrontend::start_password_reset
 #[derive(Debug, Clone, Deserialize)]
 pub struct CodeSentResult {
     pub status: String,
@@ -415,7 +415,7 @@ pub struct Regions {
     pub default: String,
 }
 
-/// The answer of [`Client::check_availability`](crate::Client::check_availability): `value` is
+/// The answer of [`Client::check_availability`](crate::frontend::FoxLoginFrontend::check_availability): `value` is
 /// the normalised form (for example a phone number in E.164) and `available` tells whether it is
 /// valid and still free in the application.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,7 +434,7 @@ pub struct SignInMethods {
     #[serde(default)]
     pub magic_link: bool,
     /// People may sign in with their username instead of the email
-    /// ([`Client::sign_in_with_identifier`](crate::Client::sign_in_with_identifier)). Missing
+    /// ([`Client::sign_in_with_identifier`](crate::frontend::FoxLoginFrontend::sign_in_with_identifier)). Missing
     /// (`false`) on older servers.
     #[serde(default)]
     pub username: bool,

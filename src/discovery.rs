@@ -753,10 +753,17 @@ mod tests {
             assert_eq!((real.method.as_str(), real.path.as_str(), real.server.as_str()), (*method, *path, *server), "{name}");
         }
         let sources = [
-            include_str!("client.rs"),
-            include_str!("client/flows.rs"),
+            include_str!("frontend/base.rs"),
+            include_str!("frontend/steps.rs"),
+            include_str!("frontend/social.rs"),
+            include_str!("frontend/magic_link.rs"),
+            include_str!("frontend/passkeys.rs"),
+            include_str!("frontend/mfa.rs"),
+            include_str!("frontend/sms.rs"),
+            include_str!("frontend/hosted.rs"),
+            include_str!("frontend/invitations.rs"),
             include_str!("admin.rs"),
-            include_str!("server.rs"),
+            include_str!("verify.rs"),
         ];
         let mut named = 0;
         for src in sources {
