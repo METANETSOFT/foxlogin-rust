@@ -60,6 +60,7 @@ pub use server::{
 #[cfg(feature = "admin")]
 pub use admin::{
     AdminClient, AdminClientBuilder, Application, BulkInvitationError, BulkInvitationItem, BulkInvitationsInput,
-    BulkInvitationsResult, CreateApplicationInput, CreateInvitationInput, CreateUserInput, InvitationList, ListInvitationsInput,
-    Provider, ProviderCredentials, UpdateProviderInput, UserBatch, UserInvitation, ADMIN_BASE_URL,
+    BulkInvitationsResult, ClaimLink, CreateApplicationInput, CreateInvitationInput, CreateUserInput, InvitationList, ListInvitationsInput,
+    Provider, ProviderCredentials, TokenVerification, UpdateApplicationInput, UpdateProviderInput, UpdateSignInSettings, UserBatch,
+    UserInvitation, ADMIN_BASE_URL,
 };

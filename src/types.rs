@@ -433,6 +433,11 @@ pub struct SignInMethods {
     /// Magic links are on (missing on older servers).
     #[serde(default)]
     pub magic_link: bool,
+    /// People may sign in with their username instead of the email
+    /// ([`Client::sign_in_with_identifier`](crate::Client::sign_in_with_identifier)). Missing
+    /// (`false`) on older servers.
+    #[serde(default)]
+    pub username: bool,
 }
 
 /// `{"google": {"enabled": true}}`

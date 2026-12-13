@@ -1,7 +1,12 @@
 # foxlogin
 
 Rust SDK for [Fox Login](https://foxlogin.app): end-user sign-up/sign-in sessions, server-side
-token verification, and a management (admin) API client.
+token verification, and a management (admin) API client. Implements Fox Login SDK contract
+0.11.
+
+**AI agents:** an agent can start without any key at the MCP server
+`https://api.foxlogin.app/mcp` (tool `create_account`): it opens an organization and an
+application, and gives you a link to claim them. This SDK is for the code you write afterwards.
 
 ## Install
 
@@ -13,7 +18,7 @@ or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-foxlogin = "0.11.0-beta.1"
+foxlogin = "0.11.0-beta.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -54,6 +59,19 @@ async fn main() -> Result<(), foxlogin::Error> {
 `sign_in`, `verify_sign_up`, `sign_in_with_code` and `confirm_password_reset` all resolve to a
 `SignInResult`: `SignedIn { user }` (the session is stored) or `MfaRequired { mfa_token, factors }`
 (nothing is stored — ask the user for their code and call `verify_mfa`).
+
+### Sign in with a username
+
+When the application lets people sign in with their username (`sign_in.username`, see
+`get_app_config().await?.sign_in.username`), take one "email or username" field and call
+`sign_in_with_identifier`. It sends `{identifier, password}`; an identifier without `@` is
+located by username, so the call reaches the user's region. A wrong or unknown username
+answers like a wrong password (`invalid_credentials`). `sign_in(email, password)` keeps
+working as before.
+
+```rust
+let result = client.sign_in_with_identifier("ece", "s3cret!").await?; // or "ece@example.com"
+```
 
 ### Passwordless sign-in and password reset
 
@@ -347,6 +365,13 @@ require_fresh_auth(&claims, &FreshAuthOptions { max_age: Some(Duration::from_sec
 // Send it to the client, which calls `step_up` and sends the request again.
 ```
 
+Local verification is the default and needs no call to Fox Login. As a fallback, the admin
+client can ask Fox Login to check a token: `admin.verify_token("app_123", &token).await?`
+(`POST /v1/applications/{app_id}/tokens/verify`, scope `users:read`; `Err` with status 401
+when the token is not valid). Call it **only from your server**, never from a browser or app:
+the API refuses requests with `Origin` or `Sec-Fetch-Site` (`403 secret_key_in_browser`). Like
+local verification it does not check session revocation.
+
 For tests or air-gapped setups, `StaticKeySource::new().with_key(kid, ed25519_bytes)`,
 `.with_ml_dsa_44_key(kid, ml_dsa_bytes)` or `StaticKeySource::from_jwks(json)` replace the
 JWKS fetch: `VerifyOptions::default().keys(source)`.
@@ -412,6 +437,7 @@ let app = org
         sector: None,
         user_countries: vec![],
         country_restriction: None,
+        token_alg: Some("ML-DSA-44".into()), // or None for EdDSA (the default)
     })
     .await?;
 ```
@@ -443,6 +469,17 @@ admin.update_provider("app_123", "github", foxlogin::UpdateProviderInput {
         ..Default::default()
     }),
 }).await?;
+
+// Let people sign in with their username (needs the `username` user field on,
+// else 400 username_field_off).
+admin.update_application("app_123", foxlogin::UpdateApplicationInput {
+    sign_in: Some(foxlogin::UpdateSignInSettings { username: Some(true) }),
+}).await?;
+
+// An organization an AI agent opened over MCP: the link for the person who should own it
+// (organization API key only; 409 already_claimed, 404 not_agent_account).
+let link = org.organization_claim_link().await?;
+println!("{}", link.claim_url);
 ```
 
 ## Hosts and paths (discovery)

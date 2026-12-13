@@ -411,6 +411,11 @@
    "path": "/v1/applications/{app_id}/stats",
    "server": "management"
   },
+  "applications.tokens.verify": {
+   "method": "POST",
+   "path": "/v1/applications/{app_id}/tokens/verify",
+   "server": "management"
+  },
   "applications.update": {
    "method": "PATCH",
    "path": "/v1/applications/{app_id}",
@@ -1051,6 +1056,11 @@
    "method": "GET",
    "path": "/v1/oauth/{provider}/start",
    "server": "hosted"
+  },
+  "organization.claim_link": {
+   "method": "POST",
+   "path": "/v1/claim-link",
+   "server": "management"
   },
   "plans.list": {
    "method": "GET",

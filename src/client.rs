@@ -722,6 +722,28 @@ impl<S: SessionStorage> Client<S> {
         }
     }
 
+    /// The region host of the user with this username (applications with `sign_in.username`
+    /// on): asks `/v1/client/locate` once per username and caches it; the entry host when that
+    /// fails. Like an email, the answer does not tell whether the username exists.
+    async fn host_for_username(&self, username: &str) -> Result<String, Error> {
+        let k = format!("username:{}", username.trim().to_lowercase());
+        if let Some(h) = self.email_hosts.lock().await.get(&k) {
+            return Ok(h.clone());
+        }
+        let entry = self.entry_host().await;
+        let located: Result<LocateResult, Error> =
+            self.send(&entry, op!("client.locate"), &[], Some(&json!({ "username": username }))).await;
+        match located {
+            Ok(r) => {
+                let host = self.override_or(Some(&r.region), &r.host);
+                self.email_hosts.lock().await.insert(k, host.clone());
+                Ok(host)
+            }
+            Err(e) if e.code == "rate_limited" || e.code == "invalid_publishable_key" => Err(e),
+            Err(_) => Ok(entry),
+        }
+    }
+
     /// The region host of the user with this phone number (SMS sign-in): asks
     /// `/v1/client/locate` once per number and caches it; the entry host when that fails.
     async fn host_for_phone(&self, phone: &str) -> Result<String, Error> {
@@ -1149,6 +1171,25 @@ impl<S: SessionStorage> Client<S> {
     pub async fn sign_in(&self, email: &str, password: &str) -> Result<SignInResult, Error> {
         let host = self.host_for_email(email).await?;
         self.complete_sign_in(op!("client.sign_in"), json!({ "email": email, "password": password }), host).await
+    }
+
+    /// Authenticates a user by email **or username** (SDK contract 0.11). The body is
+    /// `{identifier, password}`. An identifier without `@` is located as a username when the
+    /// application has `sign_in.username` on ([`SignInMethods::username`](crate::SignInMethods::username));
+    /// otherwise it is located like an email. A wrong or unknown username answers like a wrong
+    /// password (`401 invalid_credentials`). Same results as [`Client::sign_in`].
+    ///
+    /// ```no_run
+    /// # async fn run(client: &foxlogin::Client) -> Result<(), foxlogin::Error> {
+    /// let result = client.sign_in_with_identifier("ece", "s3cret!").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn sign_in_with_identifier(&self, identifier: &str, password: &str) -> Result<SignInResult, Error> {
+        let id = identifier.trim();
+        let by_username = !id.contains('@') && self.get_app_config().await.map(|c| c.sign_in.username).unwrap_or(false);
+        let host = if by_username { self.host_for_username(id).await? } else { self.host_for_email(id).await? };
+        self.complete_sign_in(op!("client.sign_in"), json!({ "identifier": identifier, "password": password }), host).await
     }
 
     /// Finishes a sign-in that returned [`SignInResult::MfaRequired`]: a 6-digit TOTP code or a

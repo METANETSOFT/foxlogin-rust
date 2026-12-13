@@ -195,20 +195,63 @@ impl AdminClient {
         decode_optional(&bytes)
     }
 
-    /// Creates a new application.
+    /// Creates a new application. `token_alg` (`"EdDSA"`, the default, or `"ML-DSA-44"`) is
+    /// sent only when set.
     pub async fn create_application(&self, input: CreateApplicationInput) -> Result<Application, Error> {
-        self.call(
-            op!("applications.create"),
-            &[],
-            Some(&json!({
-                "name": input.name,
-                "region": input.region,
-                "sector": input.sector,
-                "user_countries": input.user_countries,
-                "country_restriction": input.country_restriction,
-            })),
-        )
-        .await
+        let mut body = json!({
+            "name": input.name,
+            "region": input.region,
+            "sector": input.sector,
+            "user_countries": input.user_countries,
+            "country_restriction": input.country_restriction,
+        });
+        set_opt(&mut body, "token_alg", input.token_alg);
+        self.call(op!("applications.create"), &[], Some(&body)).await
+    }
+
+    /// Changes an application's settings (`PATCH /v1/applications/{app_id}`); only the fields
+    /// you set are sent. Turning `sign_in.username` on needs the `username` user field on,
+    /// else the API answers `400 username_field_off`.
+    ///
+    /// ```no_run
+    /// # async fn run(admin: &foxlogin::AdminClient) -> Result<(), foxlogin::Error> {
+    /// admin
+    ///     .update_application("app_123", foxlogin::UpdateApplicationInput {
+    ///         sign_in: Some(foxlogin::UpdateSignInSettings { username: Some(true) }),
+    ///     })
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn update_application(&self, app_id: &str, input: UpdateApplicationInput) -> Result<Application, Error> {
+        let mut body = json!({});
+        if let Some(sign_in) = input.sign_in {
+            let mut s = json!({});
+            set_opt(&mut s, "username", sign_in.username);
+            body["sign_in"] = s;
+        }
+        self.call(op!("applications.update"), &[("app_id", app_id)], Some(&body)).await
+    }
+
+    /// Asks Fox Login to verify a session token of the application
+    /// (`POST /v1/applications/{app_id}/tokens/verify`, scope `users:read`): `Ok` with the
+    /// algorithm and the claims when it is valid, an [`Error`] with `status == 401` when it is
+    /// not.
+    ///
+    /// **Server only.** The API refuses it with `403 secret_key_in_browser` when the request
+    /// carries `Origin` or `Sec-Fetch-Site`; never call it from a browser or app. Local
+    /// [`verify_token`](crate::verify_token) (feature `server`, EdDSA and ML-DSA-44) stays the
+    /// default: this is a fallback for platforms that cannot check an algorithm themselves. It
+    /// does not check session revocation, same as local verification.
+    pub async fn verify_token(&self, app_id: &str, token: &str) -> Result<TokenVerification, Error> {
+        self.call(op!("applications.tokens.verify"), &[("app_id", app_id)], Some(&json!({ "token": token }))).await
+    }
+
+    /// The claim link of an organization an AI agent opened over MCP (organization API key
+    /// only): give `claim_url` to the person who should own it. `409 already_claimed` once
+    /// claimed, `404 not_agent_account` for other organizations.
+    pub async fn organization_claim_link(&self) -> Result<ClaimLink, Error> {
+        self.call(op!("organization.claim_link"), &[], None).await
     }
 
     /// Lists the applications the key reaches: all of them with an organization API key, only its
@@ -380,13 +423,46 @@ fn set_opt<T: Serialize>(body: &mut serde_json::Value, key: &str, value: Option<
 }
 
 /// The payload for [`AdminClient::create_application`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CreateApplicationInput {
     pub name: String,
     pub region: String, // "EU" or "TR"
     pub sector: Option<String>,
     pub user_countries: Vec<String>,
     pub country_restriction: Option<CountryRestriction>,
+    /// The signature algorithm of the application's session tokens: `"EdDSA"` (the default
+    /// when `None`) or `"ML-DSA-44"`.
+    pub token_alg: Option<String>,
+}
+
+/// The payload for [`AdminClient::update_application`]: only the fields set are sent.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateApplicationInput {
+    pub sign_in: Option<UpdateSignInSettings>,
+}
+
+/// Sign-in settings for [`UpdateApplicationInput`].
+#[derive(Debug, Clone, Default)]
+pub struct UpdateSignInSettings {
+    /// Let people sign in with their username (needs the `username` user field on).
+    pub username: Option<bool>,
+}
+
+/// The answer of [`AdminClient::verify_token`] for a valid token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenVerification {
+    pub valid: bool,
+    /// `"EdDSA"` or `"ML-DSA-44"`.
+    pub alg: String,
+    /// The token's claims (`iss`, `sub`, `rgn`, `app`, `sid`, `labels`, `iat`, `exp`, ...), as
+    /// sent by the API.
+    pub claims: serde_json::Value,
+}
+
+/// The answer of [`AdminClient::organization_claim_link`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimLink {
+    pub claim_url: String,
 }
 
 /// The payload for [`AdminClient::create_user`].

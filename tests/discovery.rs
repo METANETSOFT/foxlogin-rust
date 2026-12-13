@@ -303,6 +303,7 @@ async fn the_management_client_follows_the_document() {
             sector: None,
             user_countries: vec![],
             country_restriction: None,
+            token_alg: None,
         })
         .await
         .unwrap();

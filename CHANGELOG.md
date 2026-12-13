@@ -2,6 +2,42 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.11.0-beta.2] - 2026-12-13
+
+Pre-release. The rest of SDK contract 0.11: sign-in by username and the new management calls.
+
+### Added
+
+- `Client::sign_in_with_identifier(identifier, password)`: sends `{identifier, password}` to
+  `POST /v1/client/sign_in`. The identifier is the email, or the username where the
+  application has `sign_in.username` on; an identifier without `@` is then located with
+  `POST /v1/client/locate {username}` (cached per username) so the call goes to the user's
+  region. `sign_in(email, password)` is unchanged and still sends `email`.
+- `SignInMethods::username` (`sign_in.username` of the app info); `false` on older servers.
+- `AdminClient::verify_token(app_id, token)` → `TokenVerification { valid, alg, claims }`
+  (`POST /v1/applications/{app_id}/tokens/verify`, scope `users:read`). Server only: the API
+  answers `403 secret_key_in_browser` to requests with `Origin` or `Sec-Fetch-Site`. A fallback;
+  local `verify_token` (EdDSA and ML-DSA-44) stays the default.
+- `CreateApplicationInput::token_alg` (`"EdDSA"`, the default, or `"ML-DSA-44"`), sent only
+  when set.
+- `AdminClient::update_application(app_id, UpdateApplicationInput)` (`PATCH
+  /v1/applications/{app_id}`), with `sign_in.username` (`UpdateSignInSettings`).
+- `AdminClient::organization_claim_link()` → `ClaimLink { claim_url }` (`POST /v1/claim-link`,
+  organization API key only).
+- Built-in operations `applications.tokens.verify`, `applications.update` and
+  `organization.claim_link`.
+- README: an AI agent can start with the MCP server `https://api.foxlogin.app/mcp` (tool
+  `create_account`, no key).
+
+New error codes are passed through as `Error::code`: `required_after_users`,
+`username_field_off`, `secret_key_in_browser`, `already_claimed`, `not_agent_account`,
+`claim_not_found`, `agent_sign_ups_closed`.
+
+### Changed
+
+- `CreateApplicationInput` derives `Default` and has the new `token_alg` field: struct
+  literals need `token_alg: None` or `..Default::default()`.
+
 ## [0.11.0-beta.1] - 2026-12-12
 
 Pre-release. SDK contract 0.11: hosts and paths come from the discovery document.
