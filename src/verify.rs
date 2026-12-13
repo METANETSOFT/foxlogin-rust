@@ -1,7 +1,7 @@
 //! Server-side token verification, backed by Fox Login's JSON Web Key Set.
 
 use crate::discovery::{self, Discovery, Trust, DEFAULT_MANAGEMENT_API};
-use crate::error::Error;
+use crate::error::{error_codes, Error};
 use crate::types::LabelValue;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -35,6 +35,10 @@ pub struct SessionClaims {
     pub sub: String,
     pub rgn: String,
     pub app: String,
+    /// The application the token is scoped to (`\"app\"` for tokens signed before
+    /// fox-operations#3960; the server now also sends an `aud` claim equal to `app`).
+    #[serde(default)]
+    pub aud: Option<String>,
     pub sid: String,
     #[serde(default)]
     /// Each value is a string or a list of strings.
@@ -478,15 +482,17 @@ impl KeySource for JwksKeySource {
 pub struct VerifyOptions<K: KeySource = JwksKeySource> {
     keys: K,
     application_id: Option<String>,
+    multi_app: bool,
     algorithm: Option<TokenAlgorithm>,
     issuer: Option<String>,
 }
 
 impl VerifyOptions<JwksKeySource> {
     /// The default options: the key sets (`jwks_uris`) and issuer of the discovery document,
-    /// no application id check.
+    /// no application id check. [`verify_token`] still requires [`VerifyOptions::application_id`]
+    /// or [`VerifyOptions::multi_app`] to be set before it accepts a token.
     pub fn new() -> Self {
-        Self { keys: JwksKeySource::default(), application_id: None, algorithm: None, issuer: None }
+        Self { keys: JwksKeySource::default(), application_id: None, multi_app: false, algorithm: None, issuer: None }
     }
 
     /// Uses one fixed key set instead of the discovery document's (no discovery; the issuer is
@@ -519,9 +525,21 @@ impl Default for VerifyOptions<JwksKeySource> {
 }
 
 impl<K: KeySource> VerifyOptions<K> {
-    /// Rejects tokens whose `app` claim does not match (error code `"wrong_application"`).
+    /// Rejects tokens whose `aud` (falling back to the legacy `app` claim) does not match
+    /// (error code `"wrong_application"`). Required by default; see [`VerifyOptions::multi_app`]
+    /// for the explicit opt-out.
     pub fn application_id(mut self, id: impl Into<String>) -> Self {
         self.application_id = Some(id.into());
+        self
+    }
+
+    /// Opts out of the mandatory application id check (fox-operations#3960) for a backend that
+    /// deliberately serves more than one of your own applications and checks
+    /// [`SessionClaims::aud`] / [`SessionClaims::app`] itself. Without this or
+    /// [`VerifyOptions::application_id`], [`verify_token`] refuses the token with
+    /// `"missing_application_id"` instead of accepting any application's token by default.
+    pub fn multi_app(mut self, multi_app: bool) -> Self {
+        self.multi_app = multi_app;
         self
     }
 
@@ -544,7 +562,7 @@ impl<K: KeySource> VerifyOptions<K> {
 
     /// Overrides the key source entirely. Inject a [`StaticKeySource`] in tests.
     pub fn keys<K2: KeySource>(self, keys: K2) -> VerifyOptions<K2> {
-        VerifyOptions { keys, application_id: self.application_id, algorithm: self.algorithm, issuer: self.issuer }
+        VerifyOptions { keys, application_id: self.application_id, multi_app: self.multi_app, algorithm: self.algorithm, issuer: self.issuer }
     }
 }
 
@@ -628,9 +646,16 @@ pub async fn verify_token<K: KeySource>(token: &str, opts: &VerifyOptions<K>) ->
     }
 
     if let Some(application_id) = &opts.application_id {
-        if &claims.app != application_id {
+        let audience = claims.aud.as_deref().unwrap_or(claims.app.as_str());
+        if audience != application_id {
             return Err(Error::local("wrong_application", "the token belongs to another application").with_status(401));
         }
+    } else if !opts.multi_app {
+        return Err(Error::local(
+            error_codes::MISSING_APPLICATION_ID,
+            "Set VerifyOptions::application_id (or VerifyOptions::multi_app(true) if this backend deliberately serves more than one of your applications).",
+        )
+        .with_status(401));
     }
 
     Ok(claims)

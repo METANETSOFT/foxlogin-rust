@@ -127,6 +127,11 @@ pub mod error_codes {
     pub const INVALID_PHONE: &str = "invalid_phone";
     /// `400`: not a valid username (3 to 32 letters, digits, `_`, `.`, `-`).
     pub const INVALID_USERNAME: &str = "invalid_username";
+    /// `401`: `VerifyOptions::application_id` (or `VerifyOptions::multi_app`) was not set
+    /// before calling [`crate::verify_token`]. Every application in a region signs with the
+    /// same region key, so a valid signature alone never says which application issued a
+    /// token (fox-operations#3960).
+    pub const MISSING_APPLICATION_ID: &str = "missing_application_id";
 }
 
 /// Mirrors the wire format: `{"error": {"code", "message", "region", "retryable", "details"}}`.

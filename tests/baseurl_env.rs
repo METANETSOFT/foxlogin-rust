@@ -247,7 +247,7 @@ async fn token_verification_reads_discovery_from_the_environment() {
     api.serve_doc(doc).await;
     let _env = with_env(Some(&api.url));
 
-    let opts = VerifyOptions::new();
+    let opts = VerifyOptions::new().multi_app(true);
     let claims = foxlogin::verify_token(&sign(&key, "eu-v1", "https://id.staging.foxlogin.app"), &opts).await.unwrap();
     assert_eq!(claims.sub, "usr_eu_1");
     assert_eq!(api.discovery_fetches().await, 1);

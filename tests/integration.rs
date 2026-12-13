@@ -280,9 +280,20 @@ async fn verify_token_accepts_eddsa_and_rejects_others() {
     let now = jsonwebtoken::get_current_timestamp() as i64;
     let good = sign_token(&key, "eu-v1", "https://api.foxlogin.app", &base_claims(now));
 
-    let opts = VerifyOptions::default().keys(keys.clone());
+    let opts = VerifyOptions::default().keys(keys.clone()).multi_app(true);
     let claims = foxlogin::verify_token(&good, &opts).await.unwrap();
     assert_eq!(claims.sub, "usr_eu_1");
+
+    // fox-operations#3960: without application_id or multi_app, verification refuses to accept
+    // any application's token by default (every application in a region signs with the same
+    // region key, so a valid signature alone never says which application issued the token).
+    let no_app_opts = VerifyOptions::default().keys(keys.clone());
+    let err = foxlogin::verify_token(&good, &no_app_opts).await.unwrap_err();
+    assert_eq!(err.code, "missing_application_id");
+
+    // The right application id is accepted; a token with a different aud/app is not.
+    let right_app_opts = VerifyOptions::default().keys(keys.clone()).application_id("app_1");
+    assert_eq!(foxlogin::verify_token(&good, &right_app_opts).await.unwrap().sub, "usr_eu_1");
 
     let wrong_app_opts = VerifyOptions::default().keys(keys.clone()).application_id("app_other");
     let err = foxlogin::verify_token(&good, &wrong_app_opts).await.unwrap_err();

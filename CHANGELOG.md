@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Security fix (fox-operations#3960): `VerifyOptions::application_id` is required by default
+
+Every application in a region signs session tokens with the same region key, so a valid
+signature alone never proved which application issued a token. Before this change,
+`verify_token` only compared the token's application when a caller explicitly set
+`VerifyOptions::application_id` — the default accepted *any* application's token. A free
+account could mint a token on its own application, set labels like `{"role": "admin"}` or a
+spoofed `email`/`email_verified`, and a victim backend that forgot to call
+`.application_id(...)` would accept it: privilege escalation / account takeover across
+tenants. Fox Login's own servers were not affected.
+
+- **Breaking:** `verify_token` now returns `Error { code: "missing_application_id" }` (401) by
+  default unless `VerifyOptions::application_id` is set (recommended) or the caller explicitly
+  opts out with `VerifyOptions::multi_app(true)` for a backend that deliberately serves more
+  than one of its own applications and checks `SessionClaims::aud`/`SessionClaims::app` itself.
+- New `SessionClaims::aud` (the application a token was issued for, when the server sends it).
+  `verify_token` checks `aud`, falling back to the legacy `app` claim for tokens signed before
+  this change.
+
 ### Added
 
 - Flexible sign-in identifiers (email, phone, username):
