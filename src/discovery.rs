@@ -17,6 +17,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const DISCOVERY_PATH: &str = "/.well-known/foxlogin-configuration";
 /// The built-in Management API host, also the built-in issuer.
 pub(crate) const DEFAULT_MANAGEMENT_API: &str = "https://api.foxlogin.app";
+/// The environment variable naming the deployment root where the discovery document is served
+/// (e.g. `https://api-staging.foxlogin.app`). Explicit builder options win over it; it wins over
+/// the built-in hosts.
+pub const BASE_URL_ENV: &str = "FOXLOGIN_BASE_URL";
+
+/// `FOXLOGIN_BASE_URL` from the process environment: trimmed, trailing `/` removed; `None` when
+/// unset, empty or not valid Unicode.
+pub fn env_base_url() -> Option<String> {
+    normalize_base_url(std::env::var(BASE_URL_ENV).ok().as_deref())
+}
+
+fn normalize_base_url(value: Option<&str>) -> Option<String> {
+    let v = value?.trim().trim_end_matches('/');
+    (!v.is_empty()).then(|| v.to_string())
+}
+
 /// Format version of the document this SDK understands.
 const FORMAT_VERSION: u64 = 1;
 /// Used when the answer has no `max-age`.
@@ -721,6 +737,14 @@ mod tests {
 
     /// The built-in table is the real document's entries for those operations, and every
     /// operation the SDK names in its source is in the table.
+    #[test]
+    fn base_url_env_value_is_normalized() {
+        assert_eq!(normalize_base_url(None), None);
+        assert_eq!(normalize_base_url(Some("")), None);
+        assert_eq!(normalize_base_url(Some("   ")), None);
+        assert_eq!(normalize_base_url(Some(" https://api-staging.foxlogin.app// ")), Some("https://api-staging.foxlogin.app".into()));
+    }
+
     #[test]
     fn the_built_in_table_matches_the_document_and_covers_the_sdk() {
         let fixture = DiscoveryDocument::parse(include_bytes!("../tests/fixtures/foxlogin-configuration.json")).unwrap();

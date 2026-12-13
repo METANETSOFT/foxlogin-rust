@@ -409,9 +409,10 @@ impl JwksKeySource {
 }
 
 impl Default for JwksKeySource {
-    /// The key sets of the discovery document at `https://api.foxlogin.app`.
+    /// The key sets of the discovery document at the `FOXLOGIN_BASE_URL` environment variable
+    /// when set, else at `https://api.foxlogin.app`.
     fn default() -> Self {
-        Self::discovered(DEFAULT_MANAGEMENT_API)
+        Self::discovered(discovery::env_base_url().unwrap_or_else(|| DEFAULT_MANAGEMENT_API.to_string()))
     }
 }
 
@@ -481,7 +482,8 @@ impl VerifyOptions<JwksKeySource> {
     }
 
     /// Where the discovery document is fetched (a base URL or the document's full URL).
-    /// Default: `https://api.foxlogin.app`. Its host is trusted in the document.
+    /// Default: the `FOXLOGIN_BASE_URL` environment variable when set, else
+    /// `https://api.foxlogin.app`. Its host is trusted in the document.
     pub fn discovery_url(mut self, url: impl Into<String>) -> Self {
         self.keys = JwksKeySource::discovered(url);
         self

@@ -501,6 +501,13 @@ method and path. A region or a path added there is used by apps that never updat
   `region_host`, `discovery_url`) are trusted, and `allowed_host` adds more. Plain `http` is
   accepted only for `localhost` and `127.0.0.1`, and only when you name it with `http://`.
 
+- `FOXLOGIN_BASE_URL` (e.g. `https://api-staging.foxlogin.app`) names the deployment root where
+  the document is read, when you set neither `base_url` nor `discovery_url`: `Client` reads the
+  document there and takes the region hosts from it, `AdminClient` uses it as the Management API
+  base, and `verify_token` reads the issuer and key sets from it. Its host is trusted. The value
+  is trimmed, empty means unset and a trailing `/` is removed. Precedence: explicit option >
+  `FOXLOGIN_BASE_URL` > built-in hosts.
+
 ```rust
 let client = foxlogin::Client::builder("pk_live_eu_...")
     .discovery_url("https://api.foxlogin.app")      // where the document is read (default)

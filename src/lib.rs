@@ -34,7 +34,7 @@ mod server;
 #[cfg(feature = "admin")]
 mod admin;
 
-pub use discovery::{DiscoveryDocument, Operation, RegionInfo, RequestOptions, DISCOVERY_PATH};
+pub use discovery::{env_base_url, DiscoveryDocument, Operation, RegionInfo, RequestOptions, BASE_URL_ENV, DISCOVERY_PATH};
 pub use error::Error;
 pub use types::{
     AppConfig, Availability, CodeSentResult, CountryRestriction, CustomField, FieldRule, GoogleRedirect, InvitationApplication,

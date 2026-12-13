@@ -188,8 +188,11 @@ impl<S: SessionStorage> ClientBuilder<S> {
     }
 
     /// Where the discovery document is fetched: a base URL (`/.well-known/foxlogin-configuration`
-    /// is appended) or the full URL of the document. Default: the entry host. Its host is
-    /// trusted (see [`ClientBuilder::allowed_host`]).
+    /// is appended) or the full URL of the document. Default: the entry host given with
+    /// [`ClientBuilder::base_url`], else the `FOXLOGIN_BASE_URL` environment variable (the
+    /// deployment root, e.g. `https://api-staging.foxlogin.app`; region hosts then come from the
+    /// document), else the built-in host of the key's region. Its host is trusted (see
+    /// [`ClientBuilder::allowed_host`]).
     pub fn discovery_url(mut self, url: impl Into<String>) -> Self {
         self.discovery_url = Some(url.into());
         self
@@ -235,6 +238,7 @@ impl<S: SessionStorage> ClientBuilder<S> {
         for host in host_overrides.values() {
             trust.allow(host);
         }
+        let explicit_base = self.base_url.is_some();
         let base_url = match self.base_url {
             Some(url) => {
                 let url = url.trim_end_matches('/').to_string();
@@ -249,12 +253,18 @@ impl<S: SessionStorage> ClientBuilder<S> {
         if let Some(url) = &self.discovery_url {
             trust.allow(url);
         }
+        // FOXLOGIN_BASE_URL names the deployment root where the document is read; region hosts
+        // then come from the document (it is not the entry host). Explicit options win.
+        let env = if explicit_base || self.discovery_url.is_some() { None } else { discovery::env_base_url() };
+        if let Some(url) = &env {
+            trust.allow(url);
+        }
         for entry in &self.allowed_hosts {
             trust.allow(entry);
         }
         let storage_key = format!("foxlogin:{}", self.publishable_key);
         let http = self.http_client.unwrap_or_default();
-        let discovery_url = discovery::document_url(self.discovery_url.as_deref().unwrap_or(&base_url));
+        let discovery_url = discovery::document_url(self.discovery_url.as_deref().or(env.as_deref()).unwrap_or(&base_url));
         let discovery_storage_key = format!("foxlogin:discovery:{discovery_url}");
         let discovery = Discovery::new(discovery_url, http.clone(), trust);
 

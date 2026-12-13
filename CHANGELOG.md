@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- `FOXLOGIN_BASE_URL` environment variable (`foxlogin::BASE_URL_ENV`, `foxlogin::env_base_url()`):
+  the deployment root where the discovery document is served (e.g.
+  `https://api-staging.foxlogin.app`); trimmed, empty means unset, trailing `/` removed. When
+  no `base_url` / `discovery_url` is given, `Client` reads the document there and takes the
+  region hosts from it (the variable is not the entry host), `AdminClient` uses it as the
+  Management API base, and `verify_token` (`VerifyOptions::new()` / `JwksKeySource::default()`)
+  reads the issuer and key sets from it. Its host is trusted by the host check. Precedence:
+  explicit option > `FOXLOGIN_BASE_URL` > built-in hosts.
+
 ## [0.11.0-beta.2] - 2026-12-13
 
 Pre-release. The rest of SDK contract 0.11: sign-in by username and the new management calls.

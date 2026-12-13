@@ -51,7 +51,9 @@ impl AdminClientBuilder {
 
     /// Overrides the management API host the client starts from (the discovery document is
     /// fetched there, and it is the host used until one is). Used for tests and self-hosting;
-    /// its host is trusted in the document.
+    /// its host is trusted in the document. Default: the `FOXLOGIN_BASE_URL` environment
+    /// variable when set (and no [`AdminClientBuilder::discovery_url`]), else
+    /// `https://api.foxlogin.app`.
     pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = Some(base_url.into());
         self
@@ -88,8 +90,15 @@ impl AdminClientBuilder {
                 "Use a secret key (sk_live_…) or an organization API key (fk_live_…).",
             ));
         }
+        // Explicit options win; then FOXLOGIN_BASE_URL (discovery and management calls); then the
+        // built-in host.
+        let base_url = match self.base_url {
+            Some(url) => Some(url),
+            None if self.discovery_url.is_none() => discovery::env_base_url(),
+            None => None,
+        };
         let mut trust = Trust::default();
-        if let Some(url) = &self.base_url {
+        if let Some(url) = &base_url {
             trust.allow(url);
         }
         if let Some(url) = &self.discovery_url {
@@ -98,7 +107,7 @@ impl AdminClientBuilder {
         for entry in &self.allowed_hosts {
             trust.allow(entry);
         }
-        let base = self.base_url.unwrap_or_else(|| ADMIN_BASE_URL.to_string());
+        let base = base_url.unwrap_or_else(|| ADMIN_BASE_URL.to_string());
         let base = base.trim_end_matches('/').to_string();
         let http = self.http_client.unwrap_or_default();
         let discovery = Discovery::new(discovery::document_url(self.discovery_url.as_deref().unwrap_or(&base)), http.clone(), trust);
