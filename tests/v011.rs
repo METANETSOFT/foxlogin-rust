@@ -166,7 +166,7 @@ async fn sign_in_with_an_email_identifier_locates_by_email() {
 }
 
 #[tokio::test]
-async fn without_username_sign_in_an_identifier_is_located_as_an_email() {
+async fn an_identifier_is_located_by_the_sign_in_box_rule_whatever_the_app_flags() {
     let mock = Mock::default();
     let base = mock.start().await;
     mock.on("GET /v1/client/app", 200, app_info(Some(false))).await;
@@ -177,7 +177,8 @@ async fn without_username_sign_in_an_identifier_is_located_as_an_email() {
 
     let err = client.sign_in_with_identifier("ece", "pw").await.unwrap_err();
     assert_eq!((err.status, err.code.as_str()), (401, "invalid_credentials"));
-    assert_eq!(mock.calls("POST /v1/client/locate").await[0].body, json!({ "email": "ece" }));
+    // the server reads the box by shape, not by the app's flags: "ece" is a username
+    assert_eq!(mock.calls("POST /v1/client/locate").await[0].body, json!({ "username": "ece" }));
 }
 
 #[tokio::test]

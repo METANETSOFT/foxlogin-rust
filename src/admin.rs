@@ -5,7 +5,7 @@
 use crate::discovery::{self, Discovery, DiscoveryDocument, RequestOptions, Trust};
 use crate::error::Error;
 use crate::transport::{call_bytes, decode_json, decode_optional, method_of};
-use crate::types::{CountryRestriction, Labels, Passkey, User};
+use crate::types::{CountryRestriction, Identifier, IdentifierKind, Labels, Passkey, User};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -288,19 +288,153 @@ impl FoxLoginServer {
         self.call(op!("applications.get"), &[("app_id", app_id)], None).await
     }
 
-    /// Creates a user directly (no verification email). On a duplicate email, returns an
-    /// [`Error`] with `code == "email_exists"` and `details["user_id"]` set to the existing
-    /// user's id.
+    /// Creates a user directly (no verification email) with at least one identifier: `email`,
+    /// `phone` (E.164) and/or `username`, of the kinds the application uses. On a duplicate
+    /// email, returns an [`Error`] with `code == "email_exists"` and `details["user_id"]` set to
+    /// the existing user's id; a taken phone or username answers `409 identifier_taken` (also
+    /// with `details["user_id"]`). Without any identifier: `400 missing_identifier`.
     pub async fn create_user(&self, app_id: &str, input: CreateUserInput) -> Result<User, Error> {
-        let body = json!({
-            "email": input.email,
+        let mut body = json!({
             "country": input.country,
             "name": input.name,
             "labels": input.labels,
             "password": input.password,
             "email_verified": input.email_verified,
         });
+        set_opt(&mut body, "email", input.email);
+        set_opt(&mut body, "phone", input.phone);
+        set_opt(&mut body, "username", input.username);
+        if input.phone_verified {
+            body["phone_verified"] = json!(true);
+        }
+        set_opt(&mut body, "profile", input.profile);
         self.call(op!("users.create"), &[("app_id", app_id)], Some(&body)).await
+    }
+
+    /// Lists the application's users, newest first (`GET /v1/applications/{app_id}/users`),
+    /// with the filters set in `input` (for example `email_verified: Some(false)` or
+    /// `phone_verified: Some(false)` for users who have not verified their email / phone).
+    pub async fn list_users(&self, app_id: &str, input: ListUsersInput) -> Result<UserList, Error> {
+        let mut query: Vec<(String, String)> = Vec::new();
+        let mut put = |k: &str, v: Option<String>| {
+            if let Some(v) = v {
+                query.push((k.to_string(), v));
+            }
+        };
+        put("q", input.q);
+        put("email", input.email);
+        put("status", input.status);
+        put("region", input.region);
+        put("country", input.country);
+        put("mfa", input.mfa);
+        put("email_verified", input.email_verified.map(|b| b.to_string()));
+        put("phone_verified", input.phone_verified.map(|b| b.to_string()));
+        put("active_since", input.active_since);
+        put("created_since", input.created_since);
+        put("sort", input.sort);
+        put("count", input.count.then(|| "true".to_string()));
+        put("limit", input.limit.map(|l| l.to_string()));
+        put("cursor", input.cursor);
+        for label in input.labels {
+            query.push(("label".to_string(), label));
+        }
+        let (method, url) = self.url(op!("users.list"), &[("app_id", app_id)]).await?;
+        let url = discovery::with_query(&url, &query)?;
+        decode_json(&call_bytes(&self.http, method, &url, &self.headers(), None).await?)
+    }
+
+    /// Replaces all of a user's labels (`PUT …/users/{user_id}/labels`; `{}` removes them) and
+    /// returns the labels as stored. End users cannot pick labels at sign-up any more: to let
+    /// them choose, show the choices in your app and call this from your backend.
+    pub async fn set_labels(&self, app_id: &str, user_id: &str, labels: &Labels) -> Result<Labels, Error> {
+        let answer: serde_json::Value =
+            self.call(op!("users.labels.set"), &[("app_id", app_id), ("user_id", user_id)], Some(&json!(labels))).await?;
+        // The stored labels; a user (or `{labels: …}`) holding them is read too.
+        if let Ok(labels) = serde_json::from_value::<Labels>(answer.clone()) {
+            return Ok(labels);
+        }
+        serde_json::from_value(answer.get("labels").cloned().unwrap_or_default())
+            .map_err(|e| Error::local("invalid_response", format!("could not decode response: {e}")))
+    }
+
+    /// A user's identifiers (email, phone, username), primary first.
+    pub async fn list_user_identifiers(&self, app_id: &str, user_id: &str) -> Result<Vec<Identifier>, Error> {
+        #[derive(Deserialize)]
+        struct Listing {
+            #[serde(default, alias = "data")]
+            identifiers: Vec<Identifier>,
+        }
+        let listing: Listing = self.call(op!("users.identifiers.list"), &[("app_id", app_id), ("user_id", user_id)], None).await?;
+        Ok(listing.identifiers)
+    }
+
+    /// Adds an identifier to a user. Owner-set values start unverified (`source: "owner"`);
+    /// the user's existing channels are notified. A dashboard Support member's key gets
+    /// [`IdentifierWriteResult::ApprovalRequested`] (`202`) instead. Errors: `409
+    /// identifier_taken`, `402 plan_limit`, `400 invalid_email` / `invalid_phone` /
+    /// `invalid_username`.
+    pub async fn add_user_identifier(
+        &self,
+        app_id: &str,
+        user_id: &str,
+        input: AddIdentifierInput,
+    ) -> Result<IdentifierWriteResult, Error> {
+        let mut body = json!({ "kind": input.kind, "value": input.value });
+        set_opt(&mut body, "verified", input.verified);
+        set_opt(&mut body, "primary", input.primary);
+        self.identifier_write(op!("users.identifiers.create"), &[("app_id", app_id), ("user_id", user_id)], Some(&body)).await
+    }
+
+    /// Changes an identifier of a user (its value, or makes it primary). Like
+    /// [`FoxLoginServer::add_user_identifier`].
+    pub async fn update_user_identifier(
+        &self,
+        app_id: &str,
+        user_id: &str,
+        identifier_id: &str,
+        input: UpdateIdentifierInput,
+    ) -> Result<IdentifierWriteResult, Error> {
+        let mut body = json!({});
+        set_opt(&mut body, "value", input.value);
+        set_opt(&mut body, "verified", input.verified);
+        set_opt(&mut body, "primary", input.primary);
+        let params = [("app_id", app_id), ("user_id", user_id), ("identifier_id", identifier_id)];
+        self.identifier_write(op!("users.identifiers.update"), &params, Some(&body)).await
+    }
+
+    /// Removes an identifier of a user. `409 last_identifier` / `required_identifier` when it is
+    /// the last one (of a required kind).
+    pub async fn delete_user_identifier(&self, app_id: &str, user_id: &str, identifier_id: &str) -> Result<IdentifierWriteResult, Error> {
+        let params = [("app_id", app_id), ("user_id", user_id), ("identifier_id", identifier_id)];
+        self.identifier_write(op!("users.identifiers.delete"), &params, None).await
+    }
+
+    /// Unfreezes a user's identifiers after a dispute.
+    pub async fn unfreeze_user(&self, app_id: &str, user_id: &str) -> Result<IdentifierWriteResult, Error> {
+        self.identifier_write(op!("users.unfreeze"), &[("app_id", app_id), ("user_id", user_id)], Some(&json!({}))).await
+    }
+
+    async fn identifier_write(
+        &self,
+        name: &str,
+        params: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<IdentifierWriteResult, Error> {
+        let (method, url) = self.url(name, params).await?;
+        let answer = decode_optional(&call_bytes(&self.http, method, &url, &self.headers(), body).await?)?;
+        IdentifierWriteResult::from_answer(answer)
+    }
+
+    /// Checks a link token your backend received (magic link, password reset, verification,
+    /// invitation) against the account it was sent for (`POST /v1/links/verify`, secret key
+    /// only): `valid`, the `user_id` and the `identifier` it was sent to. A link sent to a value
+    /// the account no longer has, or to a deleted user, fails with `410 link_stale`; with
+    /// `expect_email` / `expect_user_id`, a link of another value or user too.
+    pub async fn verify_link(&self, token: &str, options: VerifyLinkOptions) -> Result<LinkVerification, Error> {
+        let mut body = json!({ "token": token });
+        set_opt(&mut body, "expect_email", options.expect_email);
+        set_opt(&mut body, "expect_user_id", options.expect_user_id);
+        self.call(op!("links.verify"), &[], Some(&body)).await
     }
 
     /// Fetches one user by id.
@@ -483,15 +617,167 @@ pub struct ClaimLink {
     pub claim_url: String,
 }
 
-/// The payload for [`FoxLoginServer::create_user`].
+/// The payload for [`FoxLoginServer::create_user`]: at least one of `email`, `phone` and
+/// `username`, and the country.
 #[derive(Debug, Clone, Default)]
 pub struct CreateUserInput {
-    pub email: String,
+    pub email: Option<String>,
+    /// International format (E.164), e.g. `"+905321234567"`.
+    pub phone: Option<String>,
+    pub username: Option<String>,
     pub country: String,
     pub name: Option<String>,
     pub labels: Labels,
     pub password: Option<String>,
+    /// You proved the email address yourself.
     pub email_verified: bool,
+    /// You proved the phone number yourself.
+    pub phone_verified: bool,
+    /// Values of the application's user fields.
+    pub profile: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+/// Filters for [`FoxLoginServer::list_users`]. All optional.
+#[derive(Debug, Clone, Default)]
+pub struct ListUsersInput {
+    /// Part of an email or name, or a full user id.
+    pub q: Option<String>,
+    /// Exact email (case and accents ignored).
+    pub email: Option<String>,
+    /// `"active"`, `"locked"` or `"banned"`.
+    pub status: Option<String>,
+    /// `key:value` labels the user must have (each one is a `label` parameter).
+    pub labels: Vec<String>,
+    /// Regions, comma-separated (`"EU,TR"`).
+    pub region: Option<String>,
+    /// Countries, comma-separated.
+    pub country: Option<String>,
+    /// `"enabled"` or `"disabled"`.
+    pub mfa: Option<String>,
+    pub email_verified: Option<bool>,
+    pub phone_verified: Option<bool>,
+    pub active_since: Option<String>,
+    pub created_since: Option<String>,
+    /// `created_at`, `-created_at` (default), `last_sign_in_at`, `-last_sign_in_at`, `name`, `-name`.
+    pub sort: Option<String>,
+    /// Also return `total`.
+    pub count: bool,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+}
+
+/// One page of [`FoxLoginServer::list_users`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserList {
+    #[serde(default)]
+    pub data: Vec<User>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub total: Option<i64>,
+    #[serde(default)]
+    pub partial: bool,
+    #[serde(default)]
+    pub regions_unavailable: Vec<String>,
+}
+
+/// The payload for [`FoxLoginServer::add_user_identifier`].
+#[derive(Debug, Clone)]
+pub struct AddIdentifierInput {
+    pub kind: IdentifierKind,
+    pub value: String,
+    /// Sent only when set.
+    pub verified: Option<bool>,
+    /// Make it the user's primary value of its kind. Sent only when set.
+    pub primary: Option<bool>,
+}
+
+/// The payload for [`FoxLoginServer::update_user_identifier`]: only the fields set are sent.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateIdentifierInput {
+    pub value: Option<String>,
+    pub verified: Option<bool>,
+    pub primary: Option<bool>,
+}
+
+/// What an owner identifier call did.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum IdentifierWriteResult {
+    /// Done; what the server sent back (fields it did not send are empty).
+    Applied(ManagedIdentifierUpdate),
+    /// `202 {status: "approval_requested", request}`: a dashboard Support member's call waits for
+    /// an owner or admin to approve it.
+    ApprovalRequested(ApprovalRequest),
+}
+
+impl IdentifierWriteResult {
+    fn from_answer(answer: Option<serde_json::Value>) -> Result<Self, Error> {
+        let decode_err = |e: serde_json::Error| Error::local("invalid_response", format!("could not decode response: {e}"));
+        let Some(mut v) = answer else { return Ok(Self::Applied(ManagedIdentifierUpdate::default())) };
+        if v.get("status").and_then(|s| s.as_str()) == Some("approval_requested") {
+            let request = v.get_mut("request").map(serde_json::Value::take).unwrap_or_else(|| json!({}));
+            return serde_json::from_value(request).map(Self::ApprovalRequested).map_err(decode_err);
+        }
+        // A bare identifier or a bare user is read into its field.
+        if v.get("kind").is_some() && v.get("value").is_some() {
+            return serde_json::from_value(v)
+                .map(|i| Self::Applied(ManagedIdentifierUpdate { identifier: Some(i), ..Default::default() }))
+                .map_err(decode_err);
+        }
+        if v.get("id").is_some() && v.get("country").is_some() {
+            return serde_json::from_value(v)
+                .map(|u| Self::Applied(ManagedIdentifierUpdate { user: Some(u), ..Default::default() }))
+                .map_err(decode_err);
+        }
+        serde_json::from_value(v).map(Self::Applied).map_err(decode_err)
+    }
+}
+
+/// The answer of an applied owner identifier call.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManagedIdentifierUpdate {
+    #[serde(default)]
+    pub user: Option<User>,
+    #[serde(default)]
+    pub identifier: Option<Identifier>,
+    #[serde(default)]
+    pub identifiers: Vec<Identifier>,
+}
+
+/// An approval request created by a dashboard Support member's call: owners and admins approve
+/// or reject it (expires after 7 days).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub status: String,
+    /// Every other field the server sent (action, user, expiry, ...).
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Options of [`FoxLoginServer::verify_link`].
+#[derive(Debug, Clone, Default)]
+pub struct VerifyLinkOptions {
+    /// The link must have been sent to this email address.
+    pub expect_email: Option<String>,
+    /// The link must belong to this user.
+    pub expect_user_id: Option<String>,
+}
+
+/// The answer of [`FoxLoginServer::verify_link`] for a usable link.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkVerification {
+    pub valid: bool,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    /// The identifier the link was sent to, as the server describes it.
+    #[serde(default)]
+    pub identifier: Option<serde_json::Value>,
 }
 
 /// The answer of [`FoxLoginServer::batch_users`].

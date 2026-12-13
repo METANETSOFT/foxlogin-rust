@@ -17,7 +17,12 @@
 //!   (`/.well-known/foxlogin-configuration`) says, so regions and paths added after this release
 //!   are reached without an update. See [`DiscoveryDocument`] and `request(…)`.
 //! - **Validators** (always on): [`is_valid_email`], [`normalize_phone`], [`is_valid_phone`] and
-//!   [`is_valid_username`] check input before it is sent.
+//!   [`is_valid_username`] check input before it is sent; [`parse_identifier`] reads a single
+//!   sign-in box (email, phone or username) the way the server does.
+//! - **Sign-in identifiers**: a user signs in with an email, a phone number or a username, and
+//!   any of them may be missing ([`User::email`] is an `Option`). A sign-in may end in
+//!   [`SignInResult::Requirements`] (a restricted token, never a session); [`error_codes`]
+//!   lists the codes programs branch on.
 
 /// Names an operation of the discovery document (`operationId`). A marker, so a unit test can
 /// check every name the SDK uses against its built-in table.
@@ -45,19 +50,21 @@ mod verify;
 mod admin;
 
 pub use discovery::{env_base_url, DiscoveryDocument, Operation, RegionInfo, RequestOptions, BASE_URL_ENV, DISCOVERY_PATH};
-pub use error::Error;
+pub use error::{error_codes, Error};
 pub use types::{
-    AppConfig, Availability, CodeSentResult, CountryRestriction, CustomField, FieldRule, GoogleRedirect, InvitationApplication,
-    InvitationInfo, InvitationPassword, IpCheck, LabelValue, Labels, Passkey, PasskeyChallenge, PasskeySettings, PasswordResetSettings, Pkce,
-    ProviderState, Providers, Regions, Session, SignInMethods, SignInResult, SignUpSettings, SmsMfaEnabled, StepUpResult,
-    TokenPair, TotpEnabled, TotpSetup, User, UserFields,
+    requirement, AppConfig, Availability, CodeSentResult, CountryRestriction, CustomField, FieldRule, GoogleRedirect, Identifier,
+    IdentifierKind, IdentifierSettings, InvitationApplication, InvitationInfo, InvitationPassword, IpCheck, LabelValue, Labels, Passkey,
+    PasskeyChallenge, PasskeySettings, PasswordResetSettings, Pkce, ProviderState, Providers, Regions, RequirementDetails,
+    RequirementVerify, Requirements, Session, SignInMethods, SignInResult, SignUpSettings, SmsMfaEnabled, StepUpResult, TokenPair,
+    TotpEnabled, TotpSetup, User, UserFields,
 };
-pub use validate::{is_valid_email, is_valid_phone, is_valid_username, normalize_phone};
+pub use validate::{is_valid_email, is_valid_phone, is_valid_username, normalize_phone, parse_identifier};
 
 #[cfg(feature = "frontend")]
 pub use frontend::{
-    create_pkce, region_from_publishable_key, AuthState, CompleteSignUpInput, MemoryStorage, SessionStorage, SignUpInput, SignUpResult,
-    UpdateProfileInput,
+    create_pkce, region_from_publishable_key, AuthState, CompleteSignUpInput, IdentifierAction, IdentifierChange, IdentifierChangeInput,
+    IdentifierChangeStep, IdentifierFactor, IdentifierFactors, IdentifierList, IdentifierUpdate, MemoryStorage, SessionStorage,
+    SignUpInput, SignUpOutcome, SignUpResult, UpdateProfileInput,
 };
 #[cfg(feature = "social")]
 pub use frontend::social::{CompleteGoogleSignUpInput, OAuthSignInUrlInput};
@@ -78,8 +85,10 @@ pub use verify::{
 
 #[cfg(feature = "admin")]
 pub use admin::{
-    AdminClient, AdminClientBuilder, Application, BulkInvitationError, BulkInvitationItem, BulkInvitationsInput,
-    BulkInvitationsResult, ClaimLink, CreateApplicationInput, CreateInvitationInput, CreateUserInput, FoxLoginServer,
-    FoxLoginServerBuilder, InvitationList, ListInvitationsInput, Provider, ProviderCredentials, TokenVerification,
-    UpdateApplicationInput, UpdateProviderInput, UpdateSignInSettings, UserBatch, UserInvitation, ADMIN_BASE_URL,
+    AddIdentifierInput, AdminClient, AdminClientBuilder, Application, ApprovalRequest, BulkInvitationError, BulkInvitationItem,
+    BulkInvitationsInput, BulkInvitationsResult, ClaimLink, CreateApplicationInput, CreateInvitationInput, CreateUserInput,
+    FoxLoginServer, FoxLoginServerBuilder, IdentifierWriteResult, InvitationList, LinkVerification, ListInvitationsInput,
+    ListUsersInput, ManagedIdentifierUpdate, Provider, ProviderCredentials, TokenVerification, UpdateApplicationInput,
+    UpdateIdentifierInput, UpdateProviderInput, UpdateSignInSettings, UserBatch, UserInvitation, UserList, VerifyLinkOptions,
+    ADMIN_BASE_URL,
 };

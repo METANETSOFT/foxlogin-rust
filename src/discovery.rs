@@ -496,6 +496,17 @@ pub(crate) const BUILT_IN_OPERATIONS: &[(&str, &str, &str, &str)] = &[
     ("client.app", "GET", "/v1/client/app", "region"),
     ("client.check", "POST", "/v1/client/check", "region"),
     ("client.hosted.token", "POST", "/v1/client/hosted/token", "region"),
+    ("client.identifiers.changes.cancel", "DELETE", "/v1/client/identifiers/changes/{change_id}", "region"),
+    ("client.identifiers.changes.confirm", "POST", "/v1/client/identifiers/changes/{change_id}/confirm", "region"),
+    ("client.identifiers.changes.create", "POST", "/v1/client/identifiers/changes", "region"),
+    ("client.identifiers.changes.factor", "POST", "/v1/client/identifiers/changes/{change_id}/factor", "region"),
+    ("client.identifiers.changes.old_code", "POST", "/v1/client/identifiers/changes/{change_id}/old_code", "region"),
+    ("client.identifiers.changes.passkey_options", "POST", "/v1/client/identifiers/changes/{change_id}/passkey/options", "region"),
+    ("client.identifiers.changes.resend", "POST", "/v1/client/identifiers/changes/{change_id}/resend", "region"),
+    ("client.identifiers.dispute", "POST", "/v1/client/identifiers/dispute", "region"),
+    ("client.identifiers.disputes.restore", "POST", "/v1/client/identifiers/disputes/{dispute_id}/restore", "region"),
+    ("client.identifiers.list", "GET", "/v1/client/identifiers", "region"),
+    ("client.identifiers.primary", "POST", "/v1/client/identifiers/{identifier_id}/primary", "region"),
     ("client.invitations.accept", "POST", "/v1/client/invitations/accept", "region"),
     ("client.invitations.lookup", "POST", "/v1/client/invitations/lookup", "region"),
     ("client.ip", "GET", "/v1/client/ip", "region"),
@@ -520,7 +531,10 @@ pub(crate) const BUILT_IN_OPERATIONS: &[(&str, &str, &str, &str)] = &[
     ("client.password_reset.link.confirm", "POST", "/v1/client/password_reset/link/confirm", "region"),
     ("client.profile.get", "GET", "/v1/client/profile", "region"),
     ("client.profile.update", "PATCH", "/v1/client/profile", "region"),
+    ("client.requirements.complete", "POST", "/v1/client/requirements/complete", "region"),
     ("client.sign_in", "POST", "/v1/client/sign_in", "region"),
+    ("client.sign_in.code", "POST", "/v1/client/sign_in/code", "region"),
+    ("client.sign_in.code.verify", "POST", "/v1/client/sign_in/code/verify", "region"),
     ("client.sign_in.email_code", "POST", "/v1/client/sign_in/email_code", "region"),
     ("client.sign_in.email_code.verify", "POST", "/v1/client/sign_in/email_code/verify", "region"),
     ("client.sign_in.magic_link", "POST", "/v1/client/sign_in/magic_link", "region"),
@@ -537,6 +551,7 @@ pub(crate) const BUILT_IN_OPERATIONS: &[(&str, &str, &str, &str)] = &[
     ("client.sign_up", "POST", "/v1/client/sign_up", "region"),
     ("client.sign_up.code", "POST", "/v1/client/sign_up/code", "region"),
     ("client.sign_up.complete", "POST", "/v1/client/sign_up/complete", "region"),
+    ("client.sign_up.guest", "POST", "/v1/client/sign_up/guest", "region"),
     ("client.sign_up.start", "POST", "/v1/client/sign_up/start", "region"),
     ("client.sign_up.verify", "POST", "/v1/client/sign_up/verify", "region"),
     ("client.step_up", "POST", "/v1/client/step_up", "region"),
@@ -553,14 +568,22 @@ pub(crate) const BUILT_IN_OPERATIONS: &[(&str, &str, &str, &str)] = &[
     ("invitations.resend", "POST", "/v1/applications/{app_id}/invitations/{invitation_id}/resend", "management"),
     ("invitations.revoke", "POST", "/v1/applications/{app_id}/invitations/{invitation_id}/revoke", "management"),
     ("keys.jwks", "GET", "/.well-known/jwks.json", "management"),
+    ("links.verify", "POST", "/v1/links/verify", "management"),
     ("oauth.google.start", "GET", "/v1/oauth/google/start", "hosted"),
     ("oauth.start", "GET", "/v1/oauth/{provider}/start", "hosted"),
     ("organization.claim_link", "POST", "/v1/claim-link", "management"),
     ("users.batch", "POST", "/v1/applications/{app_id}/users/batch", "management"),
     ("users.create", "POST", "/v1/applications/{app_id}/users", "management"),
     ("users.get", "GET", "/v1/applications/{app_id}/users/{user_id}", "management"),
+    ("users.identifiers.create", "POST", "/v1/applications/{app_id}/users/{user_id}/identifiers", "management"),
+    ("users.identifiers.delete", "DELETE", "/v1/applications/{app_id}/users/{user_id}/identifiers/{identifier_id}", "management"),
+    ("users.identifiers.list", "GET", "/v1/applications/{app_id}/users/{user_id}/identifiers", "management"),
+    ("users.identifiers.update", "PATCH", "/v1/applications/{app_id}/users/{user_id}/identifiers/{identifier_id}", "management"),
+    ("users.labels.set", "PUT", "/v1/applications/{app_id}/users/{user_id}/labels", "management"),
+    ("users.list", "GET", "/v1/applications/{app_id}/users", "management"),
     ("users.passkeys.delete", "DELETE", "/v1/applications/{app_id}/users/{user_id}/passkeys/{passkey_id}", "management"),
     ("users.passkeys.list", "GET", "/v1/applications/{app_id}/users/{user_id}/passkeys", "management"),
+    ("users.unfreeze", "POST", "/v1/applications/{app_id}/users/{user_id}/unfreeze", "management"),
 ];
 
 /// An operation by name: from the document, else from the built-in table.
@@ -745,16 +768,47 @@ mod tests {
         assert_eq!(normalize_base_url(Some(" https://api-staging.foxlogin.app// ")), Some("https://api-staging.foxlogin.app".into()));
     }
 
+    /// Operations of the flexible sign-in identifier contract (server design
+    /// `flexible-identifier-progress.md`) that the published document does not list yet. Their
+    /// paths are the design's; once the document lists them, they must match it.
+    const NOT_YET_IN_DOCUMENT: &[&str] = &[
+        "client.identifiers.changes.cancel",
+        "client.identifiers.changes.confirm",
+        "client.identifiers.changes.create",
+        "client.identifiers.changes.factor",
+        "client.identifiers.changes.old_code",
+        "client.identifiers.changes.passkey_options",
+        "client.identifiers.changes.resend",
+        "client.identifiers.dispute",
+        "client.identifiers.disputes.restore",
+        "client.identifiers.list",
+        "client.identifiers.primary",
+        "client.requirements.complete",
+        "client.sign_in.code",
+        "client.sign_in.code.verify",
+        "client.sign_up.guest",
+        "links.verify",
+        "users.identifiers.create",
+        "users.identifiers.delete",
+        "users.identifiers.list",
+        "users.identifiers.update",
+        "users.unfreeze",
+    ];
+
     #[test]
     fn the_built_in_table_matches_the_document_and_covers_the_sdk() {
         let fixture = DiscoveryDocument::parse(include_bytes!("../tests/fixtures/foxlogin-configuration.json")).unwrap();
         for (name, method, path, server) in BUILT_IN_OPERATIONS {
-            let real = fixture.operations.get(*name).unwrap_or_else(|| panic!("{name} is not in the document"));
+            let Some(real) = fixture.operations.get(*name) else {
+                assert!(NOT_YET_IN_DOCUMENT.contains(name), "{name} is not in the document");
+                continue;
+            };
             assert_eq!((real.method.as_str(), real.path.as_str(), real.server.as_str()), (*method, *path, *server), "{name}");
         }
         let sources = [
             include_str!("frontend/base.rs"),
             include_str!("frontend/steps.rs"),
+            include_str!("frontend/identifiers.rs"),
             include_str!("frontend/social.rs"),
             include_str!("frontend/magic_link.rs"),
             include_str!("frontend/passkeys.rs"),

@@ -54,12 +54,27 @@ pub struct SessionClaims {
     /// When the second factor was passed, in Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mfa_time: Option<i64>,
-    /// Present only when the application turned email claims on.
+    /// Present only when the application turned email claims on and the user has an email.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
-    /// Present only when the application turned email claims on.
+    /// Present only when the application turned email claims on and the user has an email.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email_verified: Option<bool>,
+    /// The primary phone number (E.164). Present only when the application turned identifier
+    /// claims on and the user has a phone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_number: Option<String>,
+    /// Present only with [`SessionClaims::phone_number`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_number_verified: Option<bool>,
+    /// The primary username. Present only when the application turned identifier claims on and
+    /// the user has a username.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_username: Option<String>,
+    /// The open requirements of a restricted `requirements` token. [`verify_token`] never
+    /// returns claims with a non-empty `req` (it answers `403 requirements_pending`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub req: Vec<String>,
 }
 
 /// The token signature algorithms Fox Login issues. An application's tokens use one of them
@@ -540,7 +555,10 @@ impl<K: KeySource> VerifyOptions<K> {
 /// (FIPS 204, RFC 9964) for applications whose `token_alg` says so. A token cannot choose its
 /// own algorithm; `none`, HS256, RS256 and everything else are refused. Then the issuer, the
 /// expiry (60 second leeway) and, optionally, the application id are checked. Returns an
-/// [`Error`] (status 401, code `"invalid_token"` or `"wrong_application"`) on failure.
+/// [`Error`] (status 401, code `"invalid_token"` or `"wrong_application"`) on failure. A
+/// restricted `requirements` token (non-empty `req` claim: the sign-in still owes data, a
+/// verification or 2FA setup) is never treated as signed in: status 403, code
+/// `"requirements_pending"`, `details["requirements"]` listing what is owed.
 pub async fn verify_token<K: KeySource>(token: &str, opts: &VerifyOptions<K>) -> Result<SessionClaims, Error> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
@@ -600,6 +618,13 @@ pub async fn verify_token<K: KeySource>(token: &str, opts: &VerifyOptions<K>) ->
     };
     if claims.sub.is_empty() {
         return Err(invalid_token("the token has no subject"));
+    }
+    // A restricted token (sign-in waiting on requirements) is not a sign-in.
+    if !claims.req.is_empty() {
+        let mut e =
+            Error::local("requirements_pending", "The sign-in is not finished: the account still owes requirements.").with_status(403);
+        e.details.insert("requirements".into(), serde_json::json!(claims.req));
+        return Err(e);
     }
 
     if let Some(application_id) = &opts.application_id {

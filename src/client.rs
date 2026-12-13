@@ -69,10 +69,10 @@ impl<S: SessionStorage> ClientBuilder<S> {
 /// # async fn run() -> Result<(), foxlogin::Error> {
 /// let client = foxlogin::Client::builder("pk_live_eu_abc123").build()?;
 /// client.sign_up(foxlogin::SignUpInput {
-///     email: "a@b.com".into(), password: "s3cret!".into(), country: "DE".into(), name: None, profile: None,
+///     email: Some("a@b.com".into()), password: Some("s3cret!".into()), country: "DE".into(), ..Default::default()
 /// }).await?;
 /// match client.verify_sign_up("a@b.com", "123456").await? {
-///     foxlogin::SignInResult::SignedIn { user } => println!("signed in as {}", user.email),
+///     foxlogin::SignInResult::SignedIn { user } => println!("signed in as {}", user.id),
 ///     foxlogin::SignInResult::MfaRequired { mfa_token, .. } => {
 ///         // ask the user for a TOTP code, then:
 ///         client.verify_mfa(&mfa_token, "123456").await?;
@@ -80,6 +80,10 @@ impl<S: SessionStorage> ClientBuilder<S> {
 ///     foxlogin::SignInResult::MfaSetupRequired { mfa_token, .. } => {
 ///         // show the QR code from client.setup_totp(Some(&mfa_token)), then:
 ///         client.enable_totp("123456", Some(&mfa_token)).await?;
+///     }
+///     foxlogin::SignInResult::Requirements(req) => {
+///         // fill req.details (profile, identifiers), then:
+///         client.complete_requirements().await?;
 ///     }
 /// }
 /// let token = client.get_token().await?; // send to your backend as Bearer

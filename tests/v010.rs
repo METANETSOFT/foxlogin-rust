@@ -336,7 +336,12 @@ async fn sign_up_in_steps_and_password_reset_by_link() {
     let profile = [("username".to_string(), json!("ayse"))].into_iter().collect();
     let r = client
         .complete_sign_up(CompleteSignUpInput {
-            email: "ayse@b.com".into(), code: "123456".into(), password: "pw".into(), name: Some("Ayşe".into()), profile: Some(profile),
+            email: Some("ayse@b.com".into()),
+            code: Some("123456".into()),
+            password: Some("pw".into()),
+            name: Some("Ayşe".into()),
+            profile: Some(profile),
+            ..Default::default()
         })
         .await
         .unwrap();

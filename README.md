@@ -94,16 +94,21 @@ async fn main() -> Result<(), foxlogin::Error> {
     let client = Client::new("pk_live_eu_abc123")?;
 
     client.sign_up(foxlogin::SignUpInput {
-        email: "a@b.com".into(), password: "s3cret!".into(), country: "DE".into(), name: None, profile: None,
-    }).await?; // always resolves to "verification_sent" on success
+        email: Some("a@b.com".into()), password: Some("s3cret!".into()), country: "DE".into(), ..Default::default()
+    }).await?; // SignUpOutcome::VerificationSent { channel: "email" }
 
     match client.verify_sign_up("a@b.com", "123456").await? {
-        foxlogin::SignInResult::SignedIn { user } => println!("signed in as {}", user.email),
+        foxlogin::SignInResult::SignedIn { user } => println!("signed in as {}", user.id),
         foxlogin::SignInResult::MfaRequired { mfa_token, .. } => {
             // ask the user for their authenticator app's 6-digit code, then:
             let user = client.verify_mfa(&mfa_token, "123456").await?;
-            println!("signed in as {} after MFA", user.email);
+            println!("signed in as {} after MFA", user.id);
         }
+        foxlogin::SignInResult::Requirements(req) => {
+            // the user still owes data, a verification or 2FA setup: see "Requirements" below
+            println!("still needed: {:?}", req.requirements);
+        }
+        _ => {}
     }
 
     // Later, anywhere in the app:
@@ -113,21 +118,104 @@ async fn main() -> Result<(), foxlogin::Error> {
 ```
 
 `sign_in`, `verify_sign_up`, `sign_in_with_code` and `confirm_password_reset` all resolve to a
-`SignInResult`: `SignedIn { user }` (the session is stored) or `MfaRequired { mfa_token, factors }`
-(nothing is stored — ask the user for their code and call `verify_mfa`).
+`SignInResult`: `SignedIn { user }` (the session is stored), `MfaRequired { mfa_token, factors }`
+(nothing is stored — ask the user for their code and call `verify_mfa`) or `Requirements(..)`
+(nothing is stored — see below).
 
-### Sign in with a username
+A user may have no email: `User::email` is an `Option<String>`. A user can have an email, a
+phone (`phone`, `phone_verified`) and a username, all listed in `User::identifiers`.
 
-When the application lets people sign in with their username (`sign_in.username`, see
-`get_app_config().await?.sign_in.username`), take one "email or username" field and call
-`sign_in_with_identifier`. It sends `{identifier, password}`; an identifier without `@` is
-located by username, so the call reaches the user's region. A wrong or unknown username
-answers like a wrong password (`invalid_credentials`). `sign_in(email, password)` keeps
-working as before.
+### Sign in with an email, phone or username
+
+An application picks which identifiers its users have: `get_app_config().await?.identifiers`
+gives `email`, `phone` and `username`, each `"off"`, `"optional"` or `"required"` (`"on"` is
+read as `"optional"`), plus `guest` and `default_calling_code`. Take one sign-in box and call
+`sign_in_with_identifier`. It sends `{identifier, password}` and reads the box like the server
+does (`foxlogin::parse_identifier`): with `@` an email; `+` and digits (spaces, `-`, `(`, `)`,
+`.` ignored) a phone; with a `default_calling_code` a national number of 6+ digits is a phone
+(`0532 123 45 67` → `+905321234567`); anything else a username. The value is located in its
+region first. A wrong or unknown identifier answers like a wrong password
+(`invalid_credentials`). `sign_in(email, password)` keeps working as before.
 
 ```rust
-let result = client.sign_in_with_identifier("ece", "s3cret!").await?; // or "ece@example.com"
+let result = client.sign_in_with_identifier("ece", "s3cret!").await?; // or an email or phone
+
+// codes and password reset take the same box
+client.send_identifier_code("+905321234567").await?;
+client.sign_in_with_identifier_code("+905321234567", "123456").await?;
+client.start_password_reset_for_identifier("ece", None).await?;
+client.confirm_password_reset_for_identifier("ece", "654321", "new-password").await?;
 ```
+
+### Sign up with an email, phone or username
+
+`SignUpInput` takes at least one of `email`, `phone` and `username` (and the country). It is
+checked before sending: none given is `missing_identifier`, a bad value `invalid_email`,
+`invalid_phone` or `invalid_username` (status 0, `details["field"]`). `sign_up` returns
+`SignUpOutcome::VerificationSent { channel }` (`"email"` or `"phone"`: confirm with
+`verify_sign_up` / `verify_sign_up_identifier`), or `SignUpOutcome::Completed(result)` for a
+username-only sign-up, which signs in at once. End users cannot pick labels: set them from
+your backend (see "Let users choose a label").
+
+```rust
+use foxlogin::{SignUpInput, SignUpOutcome};
+
+match client.sign_up(SignUpInput {
+    phone: Some("+90 532 123 45 67".into()), password: Some("s3cret!".into()), country: "TR".into(), ..Default::default()
+}).await? {
+    SignUpOutcome::VerificationSent { channel } => {
+        client.verify_sign_up_identifier("+905321234567", "123456").await?;
+    }
+    SignUpOutcome::Completed(result) => { /* username-only: signed in */ }
+}
+
+// Guest accounts (when `identifiers.guest` is on, else 403 guest_disabled):
+client.sign_up_as_guest("TR").await?;
+```
+
+### Requirements
+
+When an application asks for a field, identifier, verification or 2FA the user does not have
+yet, a sign-in resolves to `SignInResult::Requirements(req)` instead of a session.
+`req.requirements` lists `requirement::DATA_REQUIRED`, `VERIFICATION_REQUIRED` and
+`MFA_SETUP_REQUIRED`; `req.details` has the `fields`, `identifiers` and the values to
+`verify`. Nothing is stored as a session: the client holds `req.requirements_token` (a
+restricted token, `requirements_token()`) in memory and uses it for `get_profile`,
+`update_profile` and the identifier calls. When the forms are done, `complete_requirements()`
+stores the real session (`403 requirements_pending` while something is still owed).
+`verify_mfa` fails with `requirements_pending` (the token is held) when the user still owes
+something after the second factor.
+
+```rust
+if let foxlogin::SignInResult::Requirements(req) = client.sign_in_with_identifier("ece", "pw").await? {
+    if req.has(foxlogin::requirement::DATA_REQUIRED) {
+        client.update_profile(foxlogin::UpdateProfileInput { /* req.details.fields */ ..Default::default() }).await?;
+    }
+    client.complete_requirements().await?; // now signed in
+}
+```
+
+### Users manage their identifiers
+
+```rust
+use foxlogin::{IdentifierAction, IdentifierChangeInput, IdentifierFactor, IdentifierKind};
+
+let list = client.list_identifiers().await?; // identifiers, factors (totp/passkey/recovery_codes), frozen
+let change = client.start_identifier_change(IdentifierChangeInput {
+    action: IdentifierAction::Change, kind: IdentifierKind::Email,
+    identifier_id: Some("idn_1".into()), value: Some("new@b.com".into()),
+}).await?;
+if change.needs("old_code") { client.submit_identifier_change_old_code(&change.id, "111111").await?; }
+if change.needs("factor") { client.submit_identifier_change_factor(&change.id, IdentifierFactor::Totp("222222".into())).await?; }
+client.confirm_identifier_change(&change.id, Some("333333")).await?; // the stored user is updated
+```
+
+A change needs a strong factor (authenticator, passkey or recovery code; never SMS or email):
+without one the server answers `403 strong_factor_required` (`details["factors"]`), except
+for an account adding its first verified email or phone. Also: `resend_identifier_change_code`,
+`cancel_identifier_change`, `make_identifier_primary`, `identifier_change_passkey_options`,
+`dispute_identifier_change(token)` (from the "this wasn't me" link, no session needed; the
+identifiers are frozen, `423 identifiers_frozen`) and `restore_identifier_dispute`.
 
 ### Passwordless sign-in and password reset
 
@@ -136,6 +224,7 @@ client.send_sign_in_code("a@b.com").await?; // always "code_sent"
 match client.sign_in_with_code("a@b.com", "123456").await? {
     foxlogin::SignInResult::SignedIn { user } => { /* ... */ }
     foxlogin::SignInResult::MfaRequired { mfa_token, .. } => { /* ... */ }
+    _ => { /* MfaSetupRequired, Requirements */ }
 }
 
 client.start_password_reset("a@b.com").await?; // always "code_sent"
@@ -410,7 +499,10 @@ let opts = VerifyOptions::default().application_id("app_123").algorithm(TokenAlg
 ```
 
 `SessionClaims` also carries the auth facts: `amr` (e.g. `["pwd", "totp", "mfa"]`), `auth_time`, `mfa`,
-`mfa_time`, `email` and `email_verified`. Before a sensitive action, check them:
+`mfa_time`, `email` and `email_verified` (both `None` for a user without an email),
+`phone_number`, `phone_number_verified`, `preferred_username` and `req`. A token whose `req`
+claim is not empty (a requirements token) is refused with `403 requirements_pending`
+(`details["requirements"]`). Before a sensitive action, check them:
 
 ```rust
 use std::time::Duration;
@@ -470,7 +562,7 @@ use foxlogin::{AdminClient, CreateUserInput};
 let admin = AdminClient::new(std::env::var("FOXLOGIN_SECRET_KEY").unwrap())?;
 
 match admin.create_user("app_123", CreateUserInput {
-    email: "new@user.com".into(), country: "TR".into(), ..Default::default()
+    email: Some("new@user.com".into()), country: "TR".into(), ..Default::default() // or phone, username
 }).await {
     Ok(user) => println!("created {}", user.id),
     Err(e) if e.code == "email_exists" => println!("already exists as {:?}", e.details_str("user_id")),
@@ -532,10 +624,40 @@ admin.update_application("app_123", foxlogin::UpdateApplicationInput {
     sign_in: Some(foxlogin::UpdateSignInSettings { username: Some(true) }),
 }).await?;
 
+// Users: search and filter (each `labels` entry is a `label=key:value` parameter)
+let page = admin.list_users("app_123", foxlogin::ListUsersInput {
+    email_verified: Some(false), phone_verified: Some(false), count: true, ..Default::default()
+}).await?; // page.data, has_more, next_cursor, total, partial, regions_unavailable
+
+// A user's identifiers. A dashboard Support member's key gets IdentifierWriteResult::ApprovalRequested
+// (202) instead of IdentifierWriteResult::Applied; 422 last_identifier / required_identifier.
+admin.list_user_identifiers("app_123", "usr_1").await?;
+admin.add_user_identifier("app_123", "usr_1", foxlogin::AddIdentifierInput {
+    kind: foxlogin::IdentifierKind::Phone, value: "+905321234567".into(), verified: Some(true), primary: None,
+}).await?;
+admin.update_user_identifier("app_123", "usr_1", "idn_1", foxlogin::UpdateIdentifierInput { primary: Some(true), ..Default::default() }).await?;
+admin.delete_user_identifier("app_123", "usr_1", "idn_2").await?;
+admin.unfreeze_user("app_123", "usr_1").await?; // after a disputed change
+
+// A link your backend received (magic link, verification link): still usable? 410 link_stale when not.
+let link = admin.verify_link("lk_...", foxlogin::VerifyLinkOptions { expect_user_id: Some("usr_1".into()), ..Default::default() }).await?;
+
 // An organization an AI agent opened over MCP: the link for the person who should own it
 // (organization API key only; 409 already_claimed, 404 not_agent_account).
 let link = org.organization_claim_link().await?;
 println!("{}", link.claim_url);
+```
+
+### Let users choose a label
+
+End users cannot send labels at sign-up any more (`labels_not_allowed`). To let them pick
+one (a plan, a team), show the choices in your app, send the pick to your backend and set it
+there; `set_labels` replaces all of the user's labels:
+
+```rust
+let mut labels = foxlogin::Labels::new();
+labels.insert("plan".into(), foxlogin::LabelValue::from("pro"));
+let stored = admin.set_labels("app_123", &user_id, &labels).await?; // PUT …/users/{id}/labels
 ```
 
 ## Hosts and paths (discovery)
@@ -600,7 +722,10 @@ before the key sets are fetched again. `VerifyOptions::discovery_url`, `allowed_
 
 Every failing call returns a `foxlogin::Error` (implements `std::error::Error`) carrying
 `status`, `code`, `message`, `retryable`, `retry_after` (seconds, from `Retry-After`), `region`
-and `details`.
+and `details`. `foxlogin::error_codes` names the codes of the identifier features
+(`STRONG_FACTOR_REQUIRED`, `REQUIREMENTS_PENDING`, `IDENTIFIER_TAKEN`, `LAST_IDENTIFIER`,
+`IDENTIFIERS_FROZEN`, `LINK_STALE`, `GUEST_DISABLED`, `PLAN_LIMIT`, ...): `e.is(code)`, and
+`e.details_strings("factors")` reads a list in `details`.
 
 ## Testing
 

@@ -265,7 +265,12 @@ async fn a_region_that_is_not_active_gets_no_new_sign_ups() {
     eu.route("GET /v1/client/app", 200, app_config()).await;
     eu.route("POST /v1/client/sign_up", 202, json!({ "status": "verification_sent" })).await;
     us.route("POST /v1/client/sign_up", 202, json!({ "status": "verification_sent" })).await;
-    let input = || foxlogin::SignUpInput { email: "a@example.com".into(), password: "pw".into(), country: "US".into(), ..Default::default() };
+    let input = || foxlogin::SignUpInput {
+        email: Some("a@example.com".into()),
+        password: Some("pw".into()),
+        country: "US".into(),
+        ..Default::default()
+    };
 
     let client = Client::builder(KEY).base_url(&eu.url).build().unwrap();
     client.sign_up(input()).await.unwrap();

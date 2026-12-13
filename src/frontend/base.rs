@@ -5,9 +5,10 @@ use crate::discovery::{self, Discovery, DiscoveryDocument, Persisted, RequestOpt
 use crate::error::Error;
 use crate::transport::{call_bytes, decode_json, decode_optional, method_of};
 use crate::types::{
-    AppConfig, Availability, CodeSentResult, IpCheck, MfaStatus, Session, SignInResponse, SignInResult, TokenPair, User,
+    AppConfig, Availability, CodeSentResult, IdentifierKind, IpCheck, MfaStatus, Requirements, SignInResponse,
+    SignInResult, TokenPair, User,
 };
-use crate::validate::{is_valid_email, normalize_phone};
+use crate::validate::{is_valid_email, is_valid_username, normalize_phone, parse_identifier};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -131,6 +132,15 @@ fn rgn_of_token(token: &str) -> Option<String> {
     let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let rgn = claims.get("rgn")?.as_str()?.trim();
     (!rgn.is_empty()).then(|| rgn.to_ascii_uppercase())
+}
+
+/// The restricted token of a sign-in that answered `status: "requirements"`, and the host of the
+/// account's region. Kept in memory only: it is not a session.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingRequirements {
+    pub(crate) token: String,
+    pub(crate) host: String,
+    pub(crate) expires_at_unix_ms: i64,
 }
 
 pub(crate) fn now_unix_ms() -> i64 {
@@ -277,6 +287,7 @@ impl<S: SessionStorage> FoxLoginFrontendBuilder<S> {
             http,
             storage_key,
             session: Mutex::new(None),
+            requirements: Mutex::new(None),
             loaded: Mutex::new(false),
             refresh_gate: Mutex::new(()),
             listeners: Mutex::new(HashMap::new()),
@@ -298,10 +309,10 @@ impl<S: SessionStorage> FoxLoginFrontendBuilder<S> {
 ///
 /// let fox = FoxLoginFrontend::new("pk_live_eu_abc123")?;
 /// fox.sign_up(SignUpInput {
-///     email: "a@b.com".into(), password: "s3cret!".into(), country: "DE".into(), name: None, profile: None,
+///     email: Some("a@b.com".into()), password: Some("s3cret!".into()), country: "DE".into(), ..Default::default()
 /// }).await?;
 /// match fox.verify_sign_up("a@b.com", "123456").await? {
-///     SignInResult::SignedIn { user } => println!("signed in as {}", user.email),
+///     SignInResult::SignedIn { user } => println!("signed in as {}", user.id),
 ///     SignInResult::MfaRequired { mfa_token, .. } => {
 ///         // ask the user for a TOTP code, then:
 ///         fox.verify_mfa(&mfa_token, "123456").await?;
@@ -309,6 +320,10 @@ impl<S: SessionStorage> FoxLoginFrontendBuilder<S> {
 ///     SignInResult::MfaSetupRequired { .. } => {
 ///         // the application requires 2FA: set it up with the `mfa` feature
 ///         // (foxlogin::frontend::mfa::setup_totp / enable_totp).
+///     }
+///     SignInResult::Requirements(req) => {
+///         // ask for what req.details names (missing fields, codes to verify), then:
+///         fox.complete_requirements().await?;
 ///     }
 /// }
 /// let token = fox.get_token().await?; // send to your backend as Bearer
@@ -341,6 +356,9 @@ pub struct FoxLoginFrontend<S: SessionStorage = MemoryStorage> {
     pub(crate) http: reqwest::Client,
     pub(crate) storage_key: String,
     pub(crate) session: Mutex<Option<StoredSession>>,
+    /// The restricted token of the last sign-in that answered `requirements` (see
+    /// [`FoxLoginFrontend::requirements_token`]).
+    pub(crate) requirements: Mutex<Option<PendingRequirements>>,
     pub(crate) loaded: Mutex<bool>,
     /// Gate ensuring at most one refresh HTTP call runs at a time. Concurrent callers queue on
     /// this `tokio::sync::Mutex`; once a caller acquires it, it re-checks whether another
@@ -599,6 +617,7 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
         self.storage.set(&self.storage_key, &raw).await?;
 
         *self.session.lock().await = Some(stored);
+        *self.requirements.lock().await = None;
         *self.loaded.lock().await = true;
 
         self.emit(AuthState { signed_in: true, user: Some(user) }).await;
@@ -607,6 +626,7 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
 
     pub(crate) async fn clear(&self) -> Result<(), Error> {
         let had_session = { self.session.lock().await.take().is_some() };
+        *self.requirements.lock().await = None;
         *self.loaded.lock().await = true;
         self.storage.remove(&self.storage_key).await?;
         if had_session {
@@ -716,17 +736,37 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
     /// per address and caches it. Fox Login answers without telling whether the address has an
     /// account. Older single-region servers: the entry host.
     pub(crate) async fn host_for_email(&self, email: &str) -> Result<String, Error> {
-        let k = email.trim().to_lowercase();
-        if let Some(h) = self.email_hosts.lock().await.get(&k) {
+        self.locate_host("email", email, email.trim().to_lowercase()).await
+    }
+
+    /// The region host of the user with this username (applications with `sign_in.username`
+    /// on): asks `/v1/client/locate` once per username and caches it; the entry host when that
+    /// fails. Like an email, the answer does not tell whether the username exists.
+    pub(crate) async fn host_for_username(&self, username: &str) -> Result<String, Error> {
+        self.locate_host("username", username, format!("username:{}", username.trim().to_lowercase())).await
+    }
+
+    /// The region host of the user with this phone number (E.164), like
+    /// [`FoxLoginFrontend::host_for_email`].
+    pub(crate) async fn host_for_phone(&self, phone: &str) -> Result<String, Error> {
+        let key = format!("phone:{}", normalize_phone(phone).unwrap_or_else(|| phone.trim().to_string()));
+        self.locate_host("phone", phone, key).await
+    }
+
+    /// Asks `/v1/client/locate` with `{field: value}` once per `cache_key`; the entry host when
+    /// that fails (except for rate limits and a bad key).
+    async fn locate_host(&self, field: &str, value: &str, cache_key: String) -> Result<String, Error> {
+        if let Some(h) = self.email_hosts.lock().await.get(&cache_key) {
             return Ok(h.clone());
         }
         let entry = self.entry_host().await;
-        let located: Result<LocateResult, Error> =
-            self.send(&entry, op!("client.locate"), &[], Some(&json!({ "email": email }))).await;
+        let mut body = json!({});
+        body[field] = json!(value);
+        let located: Result<LocateResult, Error> = self.send(&entry, op!("client.locate"), &[], Some(&body)).await;
         match located {
             Ok(r) => {
                 let host = self.override_or(Some(&r.region), &r.host);
-                self.email_hosts.lock().await.insert(k, host.clone());
+                self.email_hosts.lock().await.insert(cache_key, host.clone());
                 Ok(host)
             }
             Err(e) if e.code == "rate_limited" || e.code == "invalid_publishable_key" => Err(e),
@@ -734,25 +774,25 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
         }
     }
 
-    /// The region host of the user with this username (applications with `sign_in.username`
-    /// on): asks `/v1/client/locate` once per username and caches it; the entry host when that
-    /// fails. Like an email, the answer does not tell whether the username exists.
-    pub(crate) async fn host_for_username(&self, username: &str) -> Result<String, Error> {
-        let k = format!("username:{}", username.trim().to_lowercase());
-        if let Some(h) = self.email_hosts.lock().await.get(&k) {
-            return Ok(h.clone());
-        }
-        let entry = self.entry_host().await;
-        let located: Result<LocateResult, Error> =
-            self.send(&entry, op!("client.locate"), &[], Some(&json!({ "username": username }))).await;
-        match located {
-            Ok(r) => {
-                let host = self.override_or(Some(&r.region), &r.host);
-                self.email_hosts.lock().await.insert(k, host.clone());
-                Ok(host)
-            }
-            Err(e) if e.code == "rate_limited" || e.code == "invalid_publishable_key" => Err(e),
-            Err(_) => Ok(entry),
+    /// Reads a sign-in box value with the application's `default_calling_code` (see
+    /// [`parse_identifier`](crate::parse_identifier)). Without the app info, no calling code.
+    pub(crate) async fn classify_identifier(&self, identifier: &str) -> (IdentifierKind, String) {
+        let calling_code = self.get_app_config().await.ok().and_then(|c| c.identifiers).and_then(|i| i.default_calling_code);
+        parse_identifier(identifier, calling_code.as_deref())
+    }
+
+    /// The region host where the account with this sign-in identifier (email, phone or username,
+    /// as typed in one box) signs in: read like the server reads it
+    /// ([`parse_identifier`](crate::parse_identifier) with the application's
+    /// `default_calling_code`), then located with `/v1/client/locate` (`email`, `phone` or
+    /// `username`) once per value and cached. The answer does not tell whether an account has
+    /// it; the entry host when locating fails.
+    pub async fn host_for_identifier(&self, identifier: &str) -> Result<String, Error> {
+        let (kind, value) = self.classify_identifier(identifier).await;
+        match kind {
+            IdentifierKind::Phone => self.host_for_phone(&value).await,
+            IdentifierKind::Username => self.host_for_username(&value).await,
+            IdentifierKind::Email | IdentifierKind::Other => self.host_for_email(&value).await,
         }
     }
 
@@ -872,47 +912,114 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
         self.at_account_host_bytes(method, &path, &[], body, token).await.map(|_| ())
     }
 
-    /// Registers a new user. Always resolves to `"verification_sent"`, including when the
-    /// email address already has an account, so sign-up cannot be used to enumerate accounts.
+    /// Registers a new user with an email, a phone number (E.164) and/or a username (at least
+    /// one; see [`AppConfig::identifiers`](crate::AppConfig::identifiers) for what the
+    /// application takes), a password when the application uses passwords, and the country.
     /// `input.profile` holds the values of the application's user fields (see
     /// [`FoxLoginFrontend::get_app_config`]).
     ///
+    /// With an email or a phone, a code is sent (to the email when both are given, else by SMS)
+    /// and the answer is [`SignUpOutcome::VerificationSent`], also when the value already has an
+    /// account (no enumeration); finish with [`FoxLoginFrontend::verify_sign_up`] /
+    /// [`FoxLoginFrontend::verify_sign_up_identifier`]. With only a username the account is
+    /// created at once: [`SignUpOutcome::Completed`] (signed in, or a second step / requirements).
+    ///
     /// The user is stored in the region of `input.country`, so the request goes to that
-    /// region's host. A malformed email fails with code `invalid_email`, and a `phone` in
-    /// `input.profile` that is not an international number fails with `invalid_field`
-    /// (`details["field"] == "phone"`), both with status 0 and before anything is sent.
-    pub async fn sign_up(&self, input: SignUpInput) -> Result<SignUpResult, Error> {
-        if !is_valid_email(&input.email) {
-            let mut err = Error::local("invalid_email", "Enter a valid email address.");
-            err.details.insert("field".into(), json!("email"));
-            return Err(err);
+    /// region's host. Checked before anything is sent (status 0): no identifier
+    /// (`missing_identifier`), a malformed email (`invalid_email`), phone (`invalid_phone`) or
+    /// username (`invalid_username`), and a `phone` in `input.profile` that is not an
+    /// international number (`invalid_field`, `details["field"] == "phone"`). End users cannot
+    /// pick labels: the server answers `400 labels_not_allowed`; set labels from your backend.
+    pub async fn sign_up(&self, input: SignUpInput) -> Result<SignUpOutcome, Error> {
+        let email = input.email.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        let phone = input.phone.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        let username = input.username.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        if email.is_none() && phone.is_none() && username.is_none() {
+            return Err(local_field_error("missing_identifier", "email", "Enter an email address, a phone number or a username."));
         }
-        if let Some(serde_json::Value::String(phone)) = input.profile.as_ref().and_then(|p| p.get("phone")) {
-            if !phone.trim().is_empty() && normalize_phone(phone).is_none() {
+        if let Some(email) = email {
+            if !is_valid_email(email) {
+                return Err(local_field_error("invalid_email", "email", "Enter a valid email address."));
+            }
+        }
+        let phone = match phone {
+            Some(p) => Some(normalize_phone(p).ok_or_else(|| {
+                local_field_error("invalid_phone", "phone", "Enter the phone number with its country code, such as +905321234567.")
+            })?),
+            None => None,
+        };
+        if let Some(username) = username {
+            if !is_valid_username(username) {
+                return Err(local_field_error(
+                    "invalid_username",
+                    "username",
+                    "A username is 3 to 32 characters: letters, digits, _ . and -.",
+                ));
+            }
+        }
+        if let Some(serde_json::Value::String(p)) = input.profile.as_ref().and_then(|p| p.get("phone")) {
+            if !p.trim().is_empty() && normalize_phone(p).is_none() {
                 return Err(invalid_phone());
             }
         }
-        let email_key = input.email.trim().to_lowercase();
-        let mut body = json!({
-            "email": input.email,
-            "password": input.password,
-            "country": input.country,
-            "name": input.name,
-        });
+        let mut body = json!({ "country": input.country });
+        if let Some(email) = email {
+            body["email"] = json!(email);
+        }
+        if let Some(phone) = &phone {
+            body["phone"] = json!(phone);
+        }
+        if let Some(username) = username {
+            body["username"] = json!(username);
+        }
+        if let Some(password) = input.password.filter(|p| !p.is_empty()) {
+            body["password"] = json!(password);
+        }
+        if let Some(name) = input.name {
+            body["name"] = json!(name);
+        }
         if let Some(profile) = input.profile {
             body["profile"] = json!(profile);
         }
         // The user is stored in their country's region: send the sign-up to that region's host.
         let mut host = self.host_for_new_account(&self.region_for_country(&input.country).await).await;
-        let result = match self.send::<SignUpResult>(&host, op!("client.sign_up"), &[], Some(&body)).await {
+        let answer: serde_json::Value = match self.send(&host, op!("client.sign_up"), &[], Some(&body)).await {
             Err(e) if e.code == "wrong_region" && e.details_str("host").is_some() => {
                 host = self.override_or(e.details_str("region"), e.details_str("host").unwrap_or_default());
                 self.send(&host, op!("client.sign_up"), &[], Some(&body)).await?
             }
             other => other?,
         };
-        self.email_hosts.lock().await.insert(email_key, host);
-        Ok(result)
+        // The code is checked where it was sent.
+        if let Some(email) = email {
+            self.email_hosts.lock().await.insert(email.to_lowercase(), host.clone());
+        }
+        if let Some(phone) = &phone {
+            self.email_hosts.lock().await.insert(format!("phone:{phone}"), host.clone());
+        }
+        if let Some(username) = username {
+            self.email_hosts.lock().await.insert(format!("username:{}", username.to_lowercase()), host.clone());
+        }
+        if answer.get("status").and_then(|v| v.as_str()) == Some("verification_sent") {
+            let channel = answer.get("channel").and_then(|v| v.as_str()).map(str::to_string);
+            let channel = channel.unwrap_or_else(|| if email.is_some() { "email".into() } else { "phone".into() });
+            return Ok(SignUpOutcome::VerificationSent { channel });
+        }
+        let response: SignInResponse = serde_json::from_value(answer)
+            .map_err(|e| Error::local("invalid_response", format!("could not decode response: {e}")))?;
+        self.finish_sign_in_response(response, host).await.map(SignUpOutcome::Completed)
+    }
+
+    /// Creates a guest account (no email, phone or password; the user gets a `guest-…`
+    /// username) in the region of `country` and signs in. Needs guest accounts on for the
+    /// application ([`IdentifierSettings::guest`](crate::IdentifierSettings::guest)), else
+    /// `403 guest_disabled`. The user can add an email or phone later with
+    /// [`FoxLoginFrontend::start_identifier_change`].
+    pub async fn sign_up_as_guest(&self, country: &str) -> Result<SignInResult, Error> {
+        let first = self.host_for_new_account(&self.region_for_country(country).await).await;
+        let body = json!({ "country": country });
+        let (response, host): (SignInResponse, String) = self.post_following_region(first, op!("client.sign_up.guest"), &body).await?;
+        self.finish_sign_in_response(response, host).await
     }
 
     /// The application's public configuration: name, region, which sign-in methods are on, the
@@ -963,18 +1070,49 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
 
     /// The signed-in user, fresh from the server, with their profile. Fails with
     /// `signed_out` (status 401) when nobody is signed in.
+    ///
+    /// While a sign-in waits on requirements ([`SignInResult::Requirements`]) and nobody is
+    /// signed in, it uses the requirements token, so the form can show what is there.
     pub async fn get_profile(&self) -> Result<User, Error> {
-        let token = self.get_token().await?.ok_or_else(signed_out)?;
-        let user: User = self.at_account_host(op!("client.profile.get"), &[], None, Some(&token)).await?;
+        let user: User = self.restricted_call(op!("client.profile.get"), &[], None).await?;
         self.update_stored_user(user.clone()).await?;
         Ok(user)
+    }
+
+    /// A call that a requirements token may make too (profile, identifier changes): with the
+    /// signed-in session when there is one, else with the held requirements token at its host,
+    /// else `signed_out`.
+    pub(crate) async fn restricted_call<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        params: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<T, Error> {
+        decode_json(&self.restricted_call_bytes(name, params, body).await?)
+    }
+
+    pub(crate) async fn restricted_call_bytes(
+        &self,
+        name: &str,
+        params: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<Vec<u8>, Error> {
+        let (method, path) = self.route(name, params).await?;
+        if let Some(token) = self.get_token().await? {
+            return self.at_account_host_bytes(method, &path, &[], body, Some(&token)).await;
+        }
+        let pending = self.requirements.lock().await.clone().ok_or_else(signed_out)?;
+        call_bytes(&self.http, method, &format!("{}{path}", pending.host), &self.account_headers(Some(&pending.token)), body).await
     }
 
     /// The signed-in user changes their own details: `name` and the application's user fields
     /// marked "user can edit". An empty name or a `null` profile value removes it unless the
     /// field is required. Errors: `field_not_editable`, `missing_field`, `invalid_field` (400),
     /// `field_taken` (409), with `details_str("field")` naming the field; `signed_out` (401)
-    /// when nobody is signed in.
+    /// when nobody is signed in. Email, phone and username are identifiers: changing them here
+    /// answers `409 identifier_change_required` (use
+    /// [`FoxLoginFrontend::start_identifier_change`]). Works with a requirements token too (fill
+    /// in `data_required` fields, then [`FoxLoginFrontend::complete_requirements`]).
     ///
     /// ```no_run
     /// # async fn run(client: &foxlogin::frontend::FoxLoginFrontend) -> Result<(), foxlogin::Error> {
@@ -986,7 +1124,6 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
     /// # }
     /// ```
     pub async fn update_profile(&self, input: UpdateProfileInput) -> Result<User, Error> {
-        let token = self.get_token().await?.ok_or_else(signed_out)?;
         let mut body = json!({});
         if let Some(name) = input.name {
             body["name"] = json!(name);
@@ -994,8 +1131,7 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
         if let Some(profile) = input.profile {
             body["profile"] = json!(profile);
         }
-        let user: User =
-            self.at_account_host(op!("client.profile.update"), &[], Some(&body), Some(&token)).await?;
+        let user: User = self.restricted_call(op!("client.profile.update"), &[], Some(&body)).await?;
         self.update_stored_user(user.clone()).await?;
         Ok(user)
     }
@@ -1015,10 +1151,25 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
 
     /// Posts to a sign-in-shaped endpoint and either stores the resulting session or, when the
     /// account has two-factor authentication on, returns the MFA token without storing
-    /// anything.
+    /// anything (a `requirements` answer keeps the requirements token only).
     pub(crate) async fn complete_sign_in(&self, name: &str, body: serde_json::Value, host: String) -> Result<SignInResult, Error> {
         let response: SignInResponse = self.send(&host, name, &[], Some(&body)).await?;
+        self.finish_sign_in_response(response, host).await
+    }
+
+    /// Stores what a sign-in-shaped answer means (see [`FoxLoginFrontend::complete_sign_in`]).
+    pub(crate) async fn finish_sign_in_response(&self, response: SignInResponse, host: String) -> Result<SignInResult, Error> {
         match response {
+            SignInResponse::Requirements { requirements, details, requirements_token, access_token, expires_in, user, .. } => {
+                let held = self.hold_requirements(requirements_token.or(access_token), expires_in, user.as_ref(), host).await?;
+                Ok(SignInResult::Requirements(Requirements {
+                    requirements,
+                    details: details.unwrap_or_default(),
+                    requirements_token: held,
+                    expires_in,
+                    user,
+                }))
+            }
             SignInResponse::Mfa { status, mfa_token, factors } => {
                 self.mfa_hosts.lock().await.insert(mfa_token.clone(), host);
                 Ok(match status {
@@ -1037,12 +1188,115 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
         }
     }
 
+    /// Keeps the restricted token of a `requirements` answer (never as a session) and returns
+    /// it. Its host is the user's region when the answer names one.
+    async fn hold_requirements(&self, token: Option<String>, expires_in: i64, user: Option<&User>, host: String) -> Result<String, Error> {
+        let token = token
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| Error::local("invalid_response", "a requirements answer without requirements_token"))?;
+        let host = match user.map(|u| u.region.trim()).filter(|r| !r.is_empty()) {
+            Some(region) => self.host_of(region).await,
+            None => host,
+        };
+        let expires_in = if expires_in > 0 { expires_in } else { 600 };
+        *self.requirements.lock().await =
+            Some(PendingRequirements { token: token.clone(), host, expires_at_unix_ms: now_unix_ms() + expires_in * 1000 });
+        Ok(token)
+    }
+
+    /// For a call that returns the signed-in user after a second factor: stores the session and
+    /// returns the user. A `requirements` answer keeps the requirements token and fails with
+    /// `requirements_pending` (status 403; `details` has `requirements`, `details` and
+    /// `requirements_token`): continue with [`FoxLoginFrontend::complete_requirements`].
+    pub(crate) async fn finish_second_factor(&self, response: SignInResponse, host: String) -> Result<User, Error> {
+        match self.finish_sign_in_response(response, host).await? {
+            SignInResult::SignedIn { user } => Ok(user),
+            SignInResult::Requirements(r) => Err(requirements_error(&r)),
+            SignInResult::MfaRequired { .. } | SignInResult::MfaSetupRequired { .. } => {
+                Err(Error::local("invalid_response", "the server asked for another second factor"))
+            }
+        }
+    }
+
+    /// The restricted token of the last sign-in that answered [`SignInResult::Requirements`],
+    /// while it is valid and nobody signed in since. Send it as Bearer to your own calls of the
+    /// profile or identifier endpoints; the SDK uses it itself for
+    /// [`FoxLoginFrontend::get_profile`], [`FoxLoginFrontend::update_profile`], the identifier
+    /// calls and [`FoxLoginFrontend::complete_requirements`].
+    pub async fn requirements_token(&self) -> Option<String> {
+        let held = self.requirements.lock().await.clone()?;
+        (held.expires_at_unix_ms > now_unix_ms()).then_some(held.token)
+    }
+
+    /// Once the user has given what a [`SignInResult::Requirements`] answer asked for (profile
+    /// fields with [`FoxLoginFrontend::update_profile`], codes with the identifier calls), asks
+    /// again (`POST /v1/client/requirements/complete` with the requirements token): a full
+    /// session (stored, [`SignInResult::SignedIn`]), [`SignInResult::MfaSetupRequired`], or
+    /// [`SignInResult::Requirements`] with what is still owed. Fails with `signed_out` (401)
+    /// when no requirements token is held; see
+    /// [`FoxLoginFrontend::complete_requirements_with_token`].
+    pub async fn complete_requirements(&self) -> Result<SignInResult, Error> {
+        let held = self.requirements.lock().await.clone().ok_or_else(signed_out)?;
+        self.complete_requirements_at(&held.token, held.host).await
+    }
+
+    /// [`FoxLoginFrontend::complete_requirements`] with a requirements token you kept yourself
+    /// (sent to the entry host, following one `wrong_region` answer).
+    pub async fn complete_requirements_with_token(&self, requirements_token: &str) -> Result<SignInResult, Error> {
+        let host = match self.requirements.lock().await.clone() {
+            Some(held) if held.token == requirements_token => held.host,
+            _ => self.entry_host().await,
+        };
+        self.complete_requirements_at(requirements_token, host).await
+    }
+
+    async fn complete_requirements_at(&self, token: &str, host: String) -> Result<SignInResult, Error> {
+        let (method, path) = self.route(op!("client.requirements.complete"), &[]).await?;
+        let headers = self.account_headers(Some(token));
+        let empty = json!({});
+        let (bytes, host) = match call_bytes(&self.http, method.clone(), &format!("{host}{path}"), &headers, Some(&empty)).await {
+            Ok(b) => (b, host),
+            Err(e) => match e.details_str("host").filter(|_| e.code == "wrong_region") {
+                Some(h) => {
+                    let next = self.override_or(e.details_str("region"), h);
+                    (call_bytes(&self.http, method, &format!("{next}{path}"), &headers, Some(&empty)).await?, next)
+                }
+                None => return Err(e),
+            },
+        };
+        let response: SignInResponse = decode_json(&bytes)?;
+        self.finish_sign_in_response(response, host).await
+    }
+
     /// Confirms the verification code sent by [`FoxLoginFrontend::sign_up`]. Resolves to
     /// [`SignInResult::SignedIn`] (the session is stored) or, when the account has two-factor
     /// authentication on, [`SignInResult::MfaRequired`] — finish with [`FoxLoginFrontend::verify_mfa`].
     pub async fn verify_sign_up(&self, email: &str, code: &str) -> Result<SignInResult, Error> {
         let host = self.host_for_email(email).await?;
         self.complete_sign_in(op!("client.sign_up.verify"), json!({ "email": email, "code": code }), host).await
+    }
+
+    /// Confirms the code sent by [`FoxLoginFrontend::sign_up`] to an email **or a phone number**
+    /// (`identifier` as typed: read with [`parse_identifier`](crate::parse_identifier); an
+    /// email is sent as `email`, a phone as `phone`, anything else as `identifier`). Same
+    /// results as [`FoxLoginFrontend::verify_sign_up`].
+    pub async fn verify_sign_up_identifier(&self, identifier: &str, code: &str) -> Result<SignInResult, Error> {
+        let (body, host) = self.identifier_body(identifier).await?;
+        let mut body = body;
+        body["code"] = json!(code);
+        self.complete_sign_in(op!("client.sign_up.verify"), body, host).await
+    }
+
+    /// `{email}`, `{phone}` or `{identifier}` for a value typed in the sign-in box, and the host
+    /// of its region.
+    pub(crate) async fn identifier_body(&self, identifier: &str) -> Result<(serde_json::Value, String), Error> {
+        let (kind, value) = self.classify_identifier(identifier).await;
+        Ok(match kind {
+            IdentifierKind::Email => (json!({ "email": value }), self.host_for_email(&value).await?),
+            IdentifierKind::Phone => (json!({ "phone": value }), self.host_for_phone(&value).await?),
+            IdentifierKind::Username => (json!({ "identifier": identifier.trim() }), self.host_for_username(&value).await?),
+            IdentifierKind::Other => (json!({ "identifier": identifier.trim() }), self.entry_host().await),
+        })
     }
 
     /// Authenticates a user. Resolves to [`SignInResult::SignedIn`] (the session is stored) or,
@@ -1053,11 +1307,12 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
         self.complete_sign_in(op!("client.sign_in"), json!({ "email": email, "password": password }), host).await
     }
 
-    /// Authenticates a user by email **or username** (SDK contract 0.11). The body is
-    /// `{identifier, password}`. An identifier without `@` is located as a username when the
-    /// application has `sign_in.username` on ([`SignInMethods::username`](crate::SignInMethods::username));
-    /// otherwise it is located like an email. A wrong or unknown username answers like a wrong
-    /// password (`401 invalid_credentials`). Same results as [`FoxLoginFrontend::sign_in`].
+    /// Authenticates a user by email, **phone number or username** typed in one box. The body is
+    /// `{identifier, password}`. The value is read like the server reads it
+    /// ([`parse_identifier`](crate::parse_identifier) with the application's
+    /// `default_calling_code`) and located in its region ([`FoxLoginFrontend::host_for_identifier`]).
+    /// A wrong or unknown identifier answers like a wrong password (`401 invalid_credentials`).
+    /// Same results as [`FoxLoginFrontend::sign_in`], plus [`SignInResult::Requirements`].
     ///
     /// ```no_run
     /// # async fn run(client: &foxlogin::frontend::FoxLoginFrontend) -> Result<(), foxlogin::Error> {
@@ -1066,14 +1321,14 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
     /// # }
     /// ```
     pub async fn sign_in_with_identifier(&self, identifier: &str, password: &str) -> Result<SignInResult, Error> {
-        let id = identifier.trim();
-        let by_username = !id.contains('@') && self.get_app_config().await.map(|c| c.sign_in.username).unwrap_or(false);
-        let host = if by_username { self.host_for_username(id).await? } else { self.host_for_email(id).await? };
-        self.complete_sign_in(op!("client.sign_in"), json!({ "identifier": identifier, "password": password }), host).await
+        let host = self.host_for_identifier(identifier).await?;
+        self.complete_sign_in(op!("client.sign_in"), json!({ "identifier": identifier.trim(), "password": password }), host).await
     }
 
     /// Finishes a sign-in that returned [`SignInResult::MfaRequired`]: a 6-digit TOTP code or a
-    /// recovery code. Stores the new session and returns the signed-in user.
+    /// recovery code. Stores the new session and returns the signed-in user. When the user still
+    /// owes something, nothing is stored and the call fails with `requirements_pending` (403):
+    /// the requirements token is held, continue with [`FoxLoginFrontend::complete_requirements`].
     pub async fn verify_mfa(&self, mfa_token: &str, code: &str) -> Result<User, Error> {
         self.verify_mfa_with(mfa_token, code, None).await
     }
@@ -1090,10 +1345,9 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
         if let Some(factor) = factor {
             body["factor"] = json!(factor);
         }
-        let session: Session = self.send(&host, op!("client.sign_in.mfa"), &[], Some(&body)).await?;
+        let response: SignInResponse = self.send(&host, op!("client.sign_in.mfa"), &[], Some(&body)).await?;
         self.mfa_hosts.lock().await.remove(mfa_token);
-        self.save(session.user.clone(), session.token, Some(host)).await?;
-        Ok(session.user)
+        self.finish_second_factor(response, host).await
     }
 
     /// Emails a one-time sign-in code. Always resolves to `{status: "code_sent"}`.
@@ -1108,6 +1362,47 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
     pub async fn sign_in_with_code(&self, email: &str, code: &str) -> Result<SignInResult, Error> {
         let host = self.host_for_email(email).await?;
         self.complete_sign_in(op!("client.sign_in.email_code.verify"), json!({ "email": email, "code": code }), host).await
+    }
+
+    /// Passwordless sign-in by email **or phone**, step 1: sends a one-time code to the value
+    /// typed in the sign-in box (an email code, or an SMS for a phone number). Always resolves
+    /// to `{status: "code_sent"}`, also when no account has the value.
+    pub async fn send_identifier_code(&self, identifier: &str) -> Result<CodeSentResult, Error> {
+        let host = self.host_for_identifier(identifier).await?;
+        self.send(&host, op!("client.sign_in.code"), &[], Some(&json!({ "identifier": identifier.trim() }))).await
+    }
+
+    /// Step 2: signs in with the code from [`FoxLoginFrontend::send_identifier_code`]. Same
+    /// results as [`FoxLoginFrontend::sign_in`], plus [`SignInResult::Requirements`].
+    pub async fn sign_in_with_identifier_code(&self, identifier: &str, code: &str) -> Result<SignInResult, Error> {
+        let host = self.host_for_identifier(identifier).await?;
+        self.complete_sign_in(op!("client.sign_in.code.verify"), json!({ "identifier": identifier.trim(), "code": code }), host).await
+    }
+
+    /// Password reset for an email **or phone number** typed in the sign-in box (body
+    /// `{identifier, redirect_url?}`): an email gets a code or a link as with
+    /// [`FoxLoginFrontend::start_password_reset`]; a phone number gets an SMS code. Always
+    /// resolves to `{status: "code_sent"}` or `{status: "link_sent"}`.
+    pub async fn start_password_reset_for_identifier(&self, identifier: &str, redirect_url: Option<&str>) -> Result<CodeSentResult, Error> {
+        let host = self.host_for_identifier(identifier).await?;
+        let mut body = json!({ "identifier": identifier.trim() });
+        if let Some(url) = redirect_url.filter(|u| !u.is_empty()) {
+            body["redirect_url"] = json!(url);
+        }
+        self.send(&host, op!("client.password_reset"), &[], Some(&body)).await
+    }
+
+    /// Sets a new password with the code from
+    /// [`FoxLoginFrontend::start_password_reset_for_identifier`] (body `{identifier, code,
+    /// password}`) and signs in, like [`FoxLoginFrontend::confirm_password_reset`].
+    pub async fn confirm_password_reset_for_identifier(&self, identifier: &str, code: &str, password: &str) -> Result<SignInResult, Error> {
+        let host = self.host_for_identifier(identifier).await?;
+        self.complete_sign_in(
+            op!("client.password_reset.confirm"),
+            json!({ "identifier": identifier.trim(), "code": code, "password": password }),
+            host,
+        )
+        .await
     }
 
     /// Emails a password reset code, or a link when the application uses reset links. Always
@@ -1219,11 +1514,17 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
     }
 }
 
-/// The payload for [`FoxLoginFrontend::sign_up`].
+/// The payload for [`FoxLoginFrontend::sign_up`]: at least one of `email`, `phone` and
+/// `username`, and the country. There is no `labels`: end users cannot pick labels (set them
+/// from your backend with `FoxLoginServer::set_labels`).
 #[derive(Debug, Clone, Default)]
 pub struct SignUpInput {
-    pub email: String,
-    pub password: String,
+    pub email: Option<String>,
+    /// International format (E.164), e.g. `"+905321234567"`; spaces and dashes are fine.
+    pub phone: Option<String>,
+    pub username: Option<String>,
+    /// Required when the application uses passwords.
+    pub password: Option<String>,
     /// An ISO 3166-1 alpha-2 code. Required.
     pub country: String,
     pub name: Option<String>,
@@ -1231,10 +1532,25 @@ pub struct SignUpInput {
     pub profile: Option<BTreeMap<String, serde_json::Value>>,
 }
 
-/// The result of [`FoxLoginFrontend::sign_up`]: always `{status: "verification_sent"}`.
+/// The answer of [`FoxLoginFrontend::sign_up`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum SignUpOutcome {
+    /// A code was sent (`channel` is `"email"` or `"phone"`): confirm it with
+    /// [`FoxLoginFrontend::verify_sign_up`] / [`FoxLoginFrontend::verify_sign_up_identifier`].
+    /// Also the answer when the value already has an account.
+    VerificationSent { channel: String },
+    /// A username-only sign-up: the account was created at once.
+    Completed(SignInResult),
+}
+
+/// The result of [`FoxLoginFrontend::start_sign_up`]: `{status: "verification_sent"}` and, on
+/// newer servers, the `channel` the code went to (`"email"` or `"phone"`).
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct SignUpResult {
     pub status: String,
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
 /// The payload for [`FoxLoginFrontend::update_profile`]. `None` leaves a value unchanged.
@@ -1256,6 +1572,22 @@ pub(crate) struct LocateResult {
 pub(crate) fn invalid_phone() -> Error {
     let mut err = Error::local("invalid_field", "phone: an international number such as +905321234567.");
     err.details.insert("field".into(), json!("phone"));
+    err
+}
+
+/// A local (status 0) error about one input field.
+pub(crate) fn local_field_error(code: &str, field: &str, message: &str) -> Error {
+    let mut err = Error::local(code, message);
+    err.details.insert("field".into(), json!(field));
+    err
+}
+
+/// `requirements_pending` (403) for a second-factor call that ended in requirements.
+pub(crate) fn requirements_error(r: &Requirements) -> Error {
+    let mut err = Error::local("requirements_pending", "Finish what the account still needs, then complete the sign-in.").with_status(403);
+    err.details.insert("requirements".into(), json!(r.requirements));
+    err.details.insert("details".into(), serde_json::to_value(&r.details).unwrap_or_default());
+    err.details.insert("requirements_token".into(), json!(r.requirements_token));
     err
 }
 

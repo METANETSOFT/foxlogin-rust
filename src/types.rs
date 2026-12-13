@@ -106,12 +106,39 @@ impl PartialEq<String> for LabelValue {
 }
 
 /// A Fox Login end user, as returned by the client and admin APIs.
+///
+/// A user signs in with an email, a phone number (E.164) or a username; any of them can be
+/// missing, so `email`, `phone` and `username` are the user's *primary* value of each kind or
+/// `None`. Every value is in `identifiers` when the server sends them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
     pub id: String,
     pub region: String,
-    pub email: String,
+    /// The primary email; `None` when the account has none.
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
     pub email_verified: bool,
+    /// The primary phone number (E.164); `None` when the account has none. Missing on older
+    /// servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    /// Whether the primary phone number is verified. `false` on older servers.
+    #[serde(default)]
+    pub phone_verified: bool,
+    /// The primary username; `None` when the account has none. Missing on older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Every sign-in identifier of the user (primary first), when the server sends them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identifiers: Vec<Identifier>,
+    /// The account's identifiers are frozen after a disputed change (`423 identifiers_frozen`
+    /// until restored or unfrozen). `false` when the server does not send it.
+    #[serde(default)]
+    pub frozen: bool,
+    /// Management API only: a summary of a pending identifier change, as the server sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier_change: Option<serde_json::Value>,
     pub name: Option<String>,
     pub country: String,
     pub status: String,
@@ -123,6 +150,61 @@ pub struct User {
     /// Values of the application's user fields (username, phone, custom fields...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+/// The kind of a sign-in identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IdentifierKind {
+    Email,
+    Phone,
+    Username,
+    /// A kind newer than this SDK.
+    #[serde(other)]
+    Other,
+}
+
+impl IdentifierKind {
+    /// `"email"`, `"phone"`, `"username"` (`"other"` for a kind newer than this SDK).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Email => "email",
+            Self::Phone => "phone",
+            Self::Username => "username",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl std::fmt::Display for IdentifierKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One sign-in identifier of a user: an email, a phone number (E.164) or a username.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identifier {
+    pub id: String,
+    pub kind: IdentifierKind,
+    pub value: String,
+    /// Proven with a code (a username is always verified).
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+    /// The user's main value of this kind (the one in [`User::email`] / `phone` / `username`).
+    #[serde(default)]
+    pub primary: bool,
+    /// Who added it: `"user"`, `"owner"`, `"social"`, `"import"` or `"guest"`.
+    #[serde(default)]
+    pub source: String,
+    /// `"active"`, `"pending"` (an unverified value given at sign-up, held for 24 hours) or
+    /// `"quarantined"`.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 /// The access/refresh token pair returned by sign-in, sign-up verification and refresh.
@@ -169,14 +251,102 @@ pub enum SignInResult {
     /// [`Client::setup_totp`](crate::Client::setup_totp)`(Some(&mfa_token))`, then
     /// [`Client::enable_totp`](crate::Client::enable_totp)`(code, Some(&mfa_token))` signs in.
     MfaSetupRequired { mfa_token: String, factors: Vec<String> },
+    /// The credentials were right but the user still owes something before a full session
+    /// (`status: "requirements"`): missing required data, an unverified required email or
+    /// phone, or two-factor setup. Nothing was stored as a session; the client keeps
+    /// `requirements_token` (see
+    /// [`FoxLoginFrontend::requirements_token`](crate::frontend::FoxLoginFrontend::requirements_token)).
+    /// It works only for the profile (`get_profile` / `update_profile`), identifier changes
+    /// and [`FoxLoginFrontend::complete_requirements`](crate::frontend::FoxLoginFrontend::complete_requirements);
+    /// every other call and every server verifier answers `403 requirements_pending`.
+    Requirements(Requirements),
 }
 
-/// The raw wire shape of a sign-in response: either a [`Session`], or
-/// `{"status":"mfa_required"|"mfa_setup_required","mfa_token":...}`.
+/// A sign-in that ended with `status: "requirements"` (see [`SignInResult::Requirements`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Requirements {
+    /// What is owed: [`requirement::DATA_REQUIRED`], [`requirement::MFA_SETUP_REQUIRED`],
+    /// [`requirement::VERIFICATION_REQUIRED`] (or a newer value).
+    pub requirements: Vec<String>,
+    /// What the forms need to ask for.
+    pub details: RequirementDetails,
+    /// The restricted access token (Bearer) for the profile, identifier changes and
+    /// `complete_requirements`.
+    pub requirements_token: String,
+    /// Seconds until `requirements_token` expires.
+    pub expires_in: i64,
+    /// The user, when the server sends it.
+    pub user: Option<User>,
+}
+
+impl Requirements {
+    /// Whether `requirement` (e.g. [`requirement::DATA_REQUIRED`]) is owed.
+    pub fn has(&self, requirement: &str) -> bool {
+        self.requirements.iter().any(|r| r == requirement)
+    }
+}
+
+/// The values of [`Requirements::requirements`].
+pub mod requirement {
+    /// A required user field or identifier is missing: see [`RequirementDetails::fields`]
+    /// and [`RequirementDetails::identifiers`](super::RequirementDetails::identifiers).
+    ///
+    /// [`RequirementDetails::fields`]: super::RequirementDetails::fields
+    pub const DATA_REQUIRED: &str = "data_required";
+    /// The application (or a label) requires two-factor authentication and the user has none.
+    pub const MFA_SETUP_REQUIRED: &str = "mfa_setup_required";
+    /// A required email or phone is not verified, or the user signed in with a value they have
+    /// not verified yet: see [`RequirementDetails::verify`](super::RequirementDetails::verify).
+    pub const VERIFICATION_REQUIRED: &str = "verification_required";
+}
+
+/// What a `requirements` answer asks for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequirementDetails {
+    /// Required user fields that are missing (`"name"`, custom field keys, ...).
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// Required identifier kinds the user has none of (`"email"`, `"phone"`, `"username"`).
+    #[serde(default)]
+    pub identifiers: Vec<String>,
+    /// Values to verify: a code was sent to each.
+    #[serde(default)]
+    pub verify: Vec<RequirementVerify>,
+}
+
+/// An email or phone of the user that must be verified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequirementVerify {
+    pub id: String,
+    pub kind: IdentifierKind,
+    pub value: String,
+}
+
+/// The raw wire shape of a sign-in response: a [`Session`],
+/// `{"status":"mfa_required"|"mfa_setup_required","mfa_token":...}`, or
+/// `{"status":"requirements",...}`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SignInResponse {
+    /// Checked first: a `requirements` answer may also carry a (restricted) token pair and the
+    /// user, which must never be stored as a session.
+    Requirements {
+        #[allow(dead_code)]
+        status: RequirementsStatus,
+        #[serde(default)]
+        requirements: Vec<String>,
+        #[serde(default)]
+        details: Option<RequirementDetails>,
+        #[serde(default)]
+        requirements_token: Option<String>,
+        #[serde(default)]
+        access_token: Option<String>,
+        #[serde(default)]
+        expires_in: i64,
+        #[serde(default)]
+        user: Option<User>,
+    },
     Mfa {
         status: MfaStatus,
         mfa_token: String,
@@ -184,6 +354,13 @@ pub(crate) enum SignInResponse {
         factors: Vec<String>,
     },
     Session(Session),
+}
+
+/// `"requirements"`, the only value the [`SignInResponse::Requirements`] arm accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RequirementsStatus {
+    Requirements,
 }
 
 /// The `status` of a second-factor answer. Deserializes only from `"mfa_required"` or
@@ -283,6 +460,65 @@ pub struct AppConfig {
     /// Whether passkeys are on. Missing on older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkeys: Option<PasskeySettings>,
+    /// Which sign-in identifiers sign-up takes (off / optional / required), guest accounts and
+    /// the calling code the sign-in box adds to a national number. Missing on older servers
+    /// (email only). Replaces `label_groups`, which the server no longer sends: end users do
+    /// not pick labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifiers: Option<IdentifierSettings>,
+}
+
+/// The identifier options of an application (`identifiers` of the app info).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifierSettings {
+    /// `"off"`, `"optional"` or `"required"`.
+    #[serde(default = "mode_off")]
+    pub email: String,
+    /// `"off"`, `"optional"` or `"required"` (`"off"` while SMS is off for the application).
+    #[serde(default = "mode_off")]
+    pub phone: String,
+    /// `"off"`, `"optional"` or `"required"`.
+    #[serde(default = "mode_off")]
+    pub username: String,
+    /// Guest accounts are on: [`FoxLoginFrontend::sign_up_as_guest`](crate::frontend::FoxLoginFrontend::sign_up_as_guest).
+    #[serde(default)]
+    pub guest: bool,
+    /// Country calling code (digits, e.g. `"90"`) that turns a national number typed in the
+    /// sign-in box into E.164 (see [`parse_identifier`](crate::parse_identifier)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_calling_code: Option<String>,
+}
+
+impl IdentifierSettings {
+    /// The mode of one kind: `"off"`, `"optional"` or `"required"` (`"on"` reads as
+    /// `"optional"`).
+    pub fn mode(&self, kind: IdentifierKind) -> &str {
+        let m = match kind {
+            IdentifierKind::Email => self.email.as_str(),
+            IdentifierKind::Phone => self.phone.as_str(),
+            IdentifierKind::Username => self.username.as_str(),
+            IdentifierKind::Other => "off",
+        };
+        normalize_mode(m)
+    }
+
+    /// Whether sign-up takes this kind (optional or required).
+    pub fn is_enabled(&self, kind: IdentifierKind) -> bool {
+        self.mode(kind) != "off"
+    }
+}
+
+fn mode_off() -> String {
+    "off".to_string()
+}
+
+/// `"on"` is accepted as an alias of `"optional"`.
+fn normalize_mode(mode: &str) -> &str {
+    if mode == "on" {
+        "optional"
+    } else {
+        mode
+    }
 }
 
 /// How people join an application: `mode` is `"public"` or `"invitation_only"`.
@@ -438,6 +674,9 @@ pub struct SignInMethods {
     /// (`false`) on older servers.
     #[serde(default)]
     pub username: bool,
+    /// SMS sign-in is on (missing, `false`, on older servers).
+    #[serde(default)]
+    pub sms: bool,
 }
 
 /// `{"google": {"enabled": true}}`
@@ -467,11 +706,25 @@ pub struct UserFields {
     pub custom: Vec<CustomField>,
 }
 
-/// `mode` is `"off"`, `"optional"` or `"required"`.
+/// `mode` is `"off"`, `"optional"` or `"required"` (`"on"` is an alias of `"optional"`; see
+/// [`FieldRule::effective_mode`]). `email` is a field key too: its mode says whether an
+/// email is off, optional or required at sign-up (missing = required on older applications).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldRule {
     pub mode: String,
+    #[serde(default = "yes")]
     pub editable: bool,
+}
+
+impl FieldRule {
+    /// `mode`, with `"on"` read as `"optional"`.
+    pub fn effective_mode(&self) -> &str {
+        normalize_mode(&self.mode)
+    }
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// An application-defined field. `type` is `"text"`, `"number"`, `"date"`, `"boolean"`,
@@ -486,4 +739,16 @@ pub struct CustomField {
     pub editable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<String>>,
+    /// When the field was turned off (RFC 3339), or `None` while it is on. A custom field
+    /// can only be deleted once it has been off for 30 days (`422 custom_field_not_deletable`
+    /// before that).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_since: Option<String>,
+}
+
+impl CustomField {
+    /// `mode`, with `"on"` read as `"optional"`.
+    pub fn effective_mode(&self) -> &str {
+        normalize_mode(&self.mode)
+    }
 }

@@ -54,6 +54,21 @@ impl Error {
         self.details.get(key).and_then(|v| v.as_str())
     }
 
+    /// The strings of a list field in [`Error::details`] (for example `details["factors"]` of
+    /// a `403 strong_factor_required`, or `details["requirements"]` of a `403
+    /// requirements_pending`); empty when there is none.
+    pub fn details_strings(&self, key: &str) -> Vec<String> {
+        match self.details.get(key) {
+            Some(serde_json::Value::Array(items)) => items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether [`Error::code`] is `code` (one of [`error_codes`] or any other).
+    pub fn is(&self, code: &str) -> bool {
+        self.code == code
+    }
+
     pub(crate) fn with_status(mut self, status: u16) -> Self {
         self.status = status;
         self
@@ -71,6 +86,48 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// Stable error codes of the API that programs often branch on, for [`Error::code`] /
+/// [`Error::is`]. The server may send other codes too.
+pub mod error_codes {
+    /// `403`: adding, changing or deleting an identifier needs an authenticator app, a passkey
+    /// or recovery codes first; `details["factors"]` lists what the user can enable.
+    pub const STRONG_FACTOR_REQUIRED: &str = "strong_factor_required";
+    /// `410`: a link (magic link, reset, verification, invitation, dispute) was sent to a value
+    /// the account no longer has, or the account is gone. Ask for a new one.
+    pub const LINK_STALE: &str = "link_stale";
+    /// `403`: the token is a restricted `requirements` token (claim `req`); it is not a sign-in.
+    /// `details["requirements"]` says what is still owed.
+    pub const REQUIREMENTS_PENDING: &str = "requirements_pending";
+    /// `409`: the value belongs to another account.
+    pub const IDENTIFIER_TAKEN: &str = "identifier_taken";
+    /// `409`: email, phone and username are changed with the identifier calls, not with a
+    /// profile or user update.
+    pub const IDENTIFIER_CHANGE_REQUIRED: &str = "identifier_change_required";
+    /// `409`: the user's last identifier cannot be deleted.
+    pub const LAST_IDENTIFIER: &str = "last_identifier";
+    /// `409`: the last value of a kind the application requires cannot be deleted.
+    pub const REQUIRED_IDENTIFIER: &str = "required_identifier";
+    /// `423`: the account's identifiers are frozen after a disputed change.
+    pub const IDENTIFIERS_FROZEN: &str = "identifiers_frozen";
+    /// `400`: end users cannot pick labels at sign-up; set them from your backend
+    /// (`FoxLoginServer::set_labels`).
+    pub const LABELS_NOT_ALLOWED: &str = "labels_not_allowed";
+    /// `403`: the application does not allow guest accounts.
+    pub const GUEST_DISABLED: &str = "guest_disabled";
+    /// `400`: give at least one identifier (email, phone or username).
+    pub const MISSING_IDENTIFIER: &str = "missing_identifier";
+    /// `402`: the feature or the number needs a higher plan.
+    pub const PLAN_LIMIT: &str = "plan_limit";
+    /// `422`: a custom field can be deleted only after it has been off for 30 days.
+    pub const CUSTOM_FIELD_NOT_DELETABLE: &str = "custom_field_not_deletable";
+    /// `400`: not a valid email address.
+    pub const INVALID_EMAIL: &str = "invalid_email";
+    /// `400`: not an international phone number such as `+905321234567`.
+    pub const INVALID_PHONE: &str = "invalid_phone";
+    /// `400`: not a valid username (3 to 32 letters, digits, `_`, `.`, `-`).
+    pub const INVALID_USERNAME: &str = "invalid_username";
+}
 
 /// Mirrors the wire format: `{"error": {"code", "message", "region", "retryable", "details"}}`.
 #[derive(Debug, Default, Deserialize)]

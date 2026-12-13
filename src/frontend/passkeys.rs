@@ -17,7 +17,7 @@
 
 use super::base::{FoxLoginFrontend, SessionStorage};
 use crate::error::Error;
-use crate::types::{Session, SignInResult, User};
+use crate::types::{SignInResponse, SignInResult, User};
 use serde_json::{json, Value};
 
 pub use crate::types::{Passkey, PasskeyChallenge};
@@ -97,7 +97,7 @@ pub async fn finish_passkey_mfa<S: SessionStorage>(
     credential: Value,
 ) -> Result<User, Error> {
     let host = fox.mfa_host(mfa_token).await;
-    let session: Session = fox
+    let response: SignInResponse = fox
         .send(
             &host,
             op!("client.sign_in.mfa.passkey.verify"),
@@ -106,6 +106,5 @@ pub async fn finish_passkey_mfa<S: SessionStorage>(
         )
         .await?;
     fox.mfa_hosts.lock().await.remove(mfa_token);
-    fox.save(session.user.clone(), session.token, Some(host)).await?;
-    Ok(session.user)
+    fox.finish_second_factor(response, host).await
 }

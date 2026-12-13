@@ -6,6 +6,43 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- Flexible sign-in identifiers (email, phone, username):
+  - `User` has `phone`, `phone_verified`, `username`, `identifiers` (`Identifier`,
+    `IdentifierKind`), `frozen` and `identifier_change`.
+  - `AppConfig::identifiers` (`IdentifierSettings`: `email`, `phone`, `username` modes, `guest`,
+    `default_calling_code`; `"on"` is read as `"optional"`), `SignInMethods::sms`,
+    `CustomField::off_since`, `FieldRule::effective_mode` / `CustomField::effective_mode`.
+  - `parse_identifier(typed, default_calling_code)`: the server's sign-in box rule.
+  - `FoxLoginFrontend::host_for_identifier`, `send_identifier_code`,
+    `sign_in_with_identifier_code`, `start_password_reset_for_identifier`,
+    `confirm_password_reset_for_identifier`, `verify_sign_up_identifier`,
+    `start_sign_up_with_identifier`, `check_sign_up_code_for_identifier`, `sign_up_as_guest`.
+  - Identifier management for the signed-in user (`frontend::identifiers`): `list_identifiers`,
+    `start_identifier_change`, `submit_identifier_change_old_code`,
+    `identifier_change_passkey_options`, `submit_identifier_change_factor`,
+    `confirm_identifier_change`, `resend_identifier_change_code`, `cancel_identifier_change`,
+    `make_identifier_primary`, `dispute_identifier_change`, `restore_identifier_dispute`.
+  - The `requirements` sign-in outcome: `SignInResult::Requirements(Requirements)` with
+    `requirement::{DATA_REQUIRED, MFA_SETUP_REQUIRED, VERIFICATION_REQUIRED}`,
+    `RequirementDetails`, `RequirementVerify`. The requirements token is held in memory (never
+    as a session) and used by `get_profile`, `update_profile` and the identifier calls;
+    `requirements_token()`, `complete_requirements()`, `complete_requirements_with_token()`.
+  - `error_codes` constants (`STRONG_FACTOR_REQUIRED`, `REQUIREMENTS_PENDING`, `LINK_STALE`,
+    `IDENTIFIER_TAKEN`, `IDENTIFIER_CHANGE_REQUIRED`, `LAST_IDENTIFIER`, `REQUIRED_IDENTIFIER`,
+    `IDENTIFIERS_FROZEN`, `LABELS_NOT_ALLOWED`, `GUEST_DISABLED`, `MISSING_IDENTIFIER`,
+    `PLAN_LIMIT`, `CUSTOM_FIELD_NOT_DELETABLE`, `INVALID_EMAIL`, `INVALID_PHONE`,
+    `INVALID_USERNAME`), `Error::is` and `Error::details_strings`.
+  - Server: `FoxLoginServer::list_users` (`ListUsersInput` filters, among them
+    `email_verified` / `phone_verified`; `UserList`), `set_labels` (`PUT …/users/{id}/labels`),
+    `list_user_identifiers`, `add_user_identifier`, `update_user_identifier`,
+    `delete_user_identifier`, `unfreeze_user` (`IdentifierWriteResult`: `Applied` or a 202
+    `ApprovalRequested`), `verify_link` (`VerifyLinkOptions`, `LinkVerification`; `410
+    link_stale`). `CreateUserInput` takes `phone`, `phone_verified` and `username`.
+  - `SessionClaims::phone_number`, `phone_number_verified`, `preferred_username`, `req`.
+  - Built-in operations for the new endpoints (`client.identifiers.*`,
+    `client.requirements.complete`, `client.sign_in.code`, `client.sign_in.code.verify`,
+    `client.sign_up.guest`, `links.verify`, `users.identifiers.*`, `users.labels.set`,
+    `users.list`, `users.unfreeze`).
 - Two entry points, frontend and server (SDK spec "Frontend and server split"):
   - `foxlogin::frontend` (cargo feature `frontend`) with the core client `FoxLoginFrontend`
     (and `FoxLoginFrontendBuilder`): config, sign-up (also in steps), password and email-code
@@ -39,6 +76,30 @@ All notable changes to this project are documented in this file.
 - Cargo features: `client` now means the all-in-one client and turns on `frontend` and every
   feature unit; `server` now also turns on `admin` (it is the server entry point). Defaults
   (`client`, `server`, `admin`) are unchanged, as is everything they make available.
+- `sign_in_with_identifier` reads the box by the server's rule and locates by email, phone or
+  username by the value's shape. Before, a value without `@` was located by username only when
+  `sign_in.username` was on, else as an email. It sends the trimmed value.
+- `verify_mfa`, `finish_waiting_sign_in` and passkey MFA fail with `403 requirements_pending`
+  (the requirements token is held) when the server answers `status: "requirements"`.
+- `sms` uses the shared `host_for_phone`.
+
+### Breaking changes
+
+- `User::email` is `Option<String>` (a user may sign up with only a phone or a username);
+  `email_verified` defaults to `false` when absent.
+- `SignInResult` has a new variant, `Requirements(Requirements)`: exhaustive matches need an arm.
+- `SignUpInput`: `email` and `password` are `Option<String>`, new `phone` and `username`; there
+  is no `labels`. `sign_up` returns `SignUpOutcome` (`VerificationSent { channel }` or
+  `Completed(SignInResult)`) instead of `SignUpResult`; it checks identifiers locally
+  (`missing_identifier`, `invalid_email`, `invalid_phone`, `invalid_username`).
+- `CompleteSignUpInput`: every field is optional (`email`, `phone`, `identifier`, `code`,
+  `password`, `username`, `name`, `profile`, `country`).
+- `CreateUserInput::email` is `Option<String>`.
+- `SessionClaims` has new public fields (struct literals need them).
+- `verify_token` refuses a token with a non-empty `req` claim (`403 requirements_pending`).
+- `FieldRule::editable` defaults to `true` when absent.
+- `sign_in_with_identifier` locates a value without `@` by its shape (phone or username) even
+  when `sign_in.username` is off.
 
 ## [0.11.0-beta.2] - 2026-12-13
 

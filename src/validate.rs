@@ -84,3 +84,44 @@ pub fn is_valid_username(username: &str) -> bool {
     let u = username.trim();
     (3..=32).contains(&u.len()) && u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
+
+/// Reads what a person typed in a single sign-in box, the way Fox Login does: trimmed; with an
+/// `@` it is an email; otherwise, without spaces, `-`, `(`, `)` and `.`, a leading `+` and
+/// digits make it a phone; with the application's `default_calling_code` (see
+/// [`IdentifierSettings`](crate::IdentifierSettings)) a national number of at least 6 digits
+/// becomes `+<code><number>` (a leading `0` dropped, `00` read as `+`); anything else is a
+/// username. Returns the kind and the value to send. It does not check the value; the server
+/// does (`invalid_email`, `invalid_phone`, `invalid_username`).
+///
+/// ```
+/// use foxlogin::{parse_identifier, IdentifierKind};
+///
+/// assert_eq!(parse_identifier(" ece@anka.com ", None), (IdentifierKind::Email, "ece@anka.com".to_string()));
+/// assert_eq!(parse_identifier("+90 532 123-45-67", None), (IdentifierKind::Phone, "+905321234567".to_string()));
+/// assert_eq!(parse_identifier("0532 123 45 67", Some("90")), (IdentifierKind::Phone, "+905321234567".to_string()));
+/// assert_eq!(parse_identifier("05321234567", None), (IdentifierKind::Username, "05321234567".to_string()));
+/// assert_eq!(parse_identifier("ece_k", Some("90")), (IdentifierKind::Username, "ece_k".to_string()));
+/// ```
+pub fn parse_identifier(typed: &str, default_calling_code: Option<&str>) -> (crate::IdentifierKind, String) {
+    use crate::IdentifierKind;
+    let t = typed.trim();
+    if t.contains('@') {
+        return (IdentifierKind::Email, t.to_string());
+    }
+    let compact: String = t.chars().filter(|c| !matches!(c, ' ' | '-' | '(' | ')' | '.')).collect();
+    if let Some(rest) = compact.strip_prefix('+') {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return (IdentifierKind::Phone, compact);
+        }
+    }
+    if let Some(cc) = default_calling_code.map(str::trim).filter(|c| !c.is_empty()) {
+        if compact.len() >= 6 && compact.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some(intl) = compact.strip_prefix("00") {
+                return (IdentifierKind::Phone, format!("+{intl}"));
+            }
+            let national = compact.strip_prefix('0').unwrap_or(&compact);
+            return (IdentifierKind::Phone, format!("+{cc}{national}"));
+        }
+    }
+    (IdentifierKind::Username, t.to_string())
+}

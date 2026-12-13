@@ -15,7 +15,7 @@
 
 use super::base::{invalid_phone, now_unix_ms, signed_out, AuthState, FoxLoginFrontend, SessionStorage, StoredSession};
 use crate::error::Error;
-use crate::types::{CodeSentResult, Session};
+use crate::types::{CodeSentResult, SignInResponse};
 use crate::validate::normalize_phone;
 use serde_json::{json, Value};
 
@@ -64,13 +64,15 @@ async fn mfa_post_no_content<S: SessionStorage>(
 
 /// Stores the session an enable call returned with `mfa_token` (the waiting sign-in finishes).
 async fn finish_waiting_sign_in<S: SessionStorage>(fox: &FoxLoginFrontend<S>, token: &str, r: Value) -> Result<Option<crate::types::User>, Error> {
-    let Ok(session) = serde_json::from_value::<Session>(r) else { return Ok(None) };
+    let Ok(response) = serde_json::from_value::<SignInResponse>(r) else { return Ok(None) };
+    if matches!(response, SignInResponse::Mfa { .. }) {
+        return Ok(None);
+    }
     let host = match fox.mfa_hosts.lock().await.remove(token) {
         Some(h) => h,
         None => fox.entry_host().await,
     };
-    fox.save(session.user.clone(), session.token, Some(host)).await?;
-    Ok(Some(session.user))
+    fox.finish_second_factor(response, host).await.map(Some)
 }
 
 /// Starts two-factor setup: returns the secret and an `otpauth://` URL to show as a QR code. For

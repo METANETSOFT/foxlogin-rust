@@ -4,7 +4,8 @@
 //!   providers), authenticated with a secret key (`sk_live_…`) or an organization API key
 //!   (`fk_live_…`). [`AdminClient`] is its name in earlier versions and stays as an alias.
 //! - [`verify_token`]: checks a Fox Login access token (EdDSA or ML-DSA-44, by `kid`) and returns
-//!   its claims; [`require_fresh_auth`] checks a recent sign-in or step-up.
+//!   its claims; a restricted `requirements` token (claim `req`) is refused with `403
+//!   requirements_pending`. [`require_fresh_auth`] checks a recent sign-in or step-up.
 //!
 //! Never ship this module's keys to a browser or an app.
 //!
@@ -20,10 +21,12 @@
 //! ```
 
 pub use crate::admin::{
-    AdminClient, AdminClientBuilder, Application, BulkInvitationError, BulkInvitationItem, BulkInvitationsInput,
-    BulkInvitationsResult, ClaimLink, CreateApplicationInput, CreateInvitationInput, CreateUserInput, FoxLoginServer,
-    FoxLoginServerBuilder, InvitationList, ListInvitationsInput, Provider, ProviderCredentials, TokenVerification,
-    UpdateApplicationInput, UpdateProviderInput, UpdateSignInSettings, UserBatch, UserInvitation, ADMIN_BASE_URL,
+    AddIdentifierInput, AdminClient, AdminClientBuilder, Application, ApprovalRequest, BulkInvitationError, BulkInvitationItem,
+    BulkInvitationsInput, BulkInvitationsResult, ClaimLink, CreateApplicationInput, CreateInvitationInput, CreateUserInput,
+    FoxLoginServer, FoxLoginServerBuilder, IdentifierWriteResult, InvitationList, LinkVerification, ListInvitationsInput,
+    ListUsersInput, ManagedIdentifierUpdate, Provider, ProviderCredentials, TokenVerification, UpdateApplicationInput,
+    UpdateIdentifierInput, UpdateProviderInput, UpdateSignInSettings, UserBatch, UserInvitation, UserList, VerifyLinkOptions,
+    ADMIN_BASE_URL,
 };
 pub use crate::verify::{
     require_fresh_auth, verify_token, FreshAuthOptions, JwksKeySource, KeySource, SessionClaims, StaticKeySource, TokenAlgorithm,
@@ -31,5 +34,5 @@ pub use crate::verify::{
 };
 
 pub use crate::discovery::{DiscoveryDocument, RequestOptions};
-pub use crate::error::Error;
-pub use crate::types::{LabelValue, Labels, User};
+pub use crate::error::{error_codes, Error};
+pub use crate::types::{Identifier, IdentifierKind, LabelValue, Labels, User};

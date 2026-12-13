@@ -1,9 +1,9 @@
 //! Core calls added with SDK contract 0.10 (sign-up in steps, password reset by link) and the
 //! helpers the feature units share.
 
-use super::base::{invalid_phone, signed_out, FoxLoginFrontend, SessionStorage, SignUpResult};
+use super::base::{invalid_phone, local_field_error, signed_out, FoxLoginFrontend, SessionStorage, SignUpResult};
 use crate::error::Error;
-use crate::types::{CodeSentResult, Pkce, SignInResult};
+use crate::types::{CodeSentResult, IdentifierKind, Pkce, SignInResult};
 use crate::validate::{is_valid_email, normalize_phone};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -11,14 +11,22 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-/// The payload for [`FoxLoginFrontend::complete_sign_up`]. `name` and `profile` are optional.
+/// The payload for [`FoxLoginFrontend::complete_sign_up`]: the email, phone or sign-in box
+/// `identifier` the code went to (with `code`), or only a `username` and the `country` for a
+/// username-only sign-up (no code). Everything else is optional.
 #[derive(Debug, Clone, Default)]
 pub struct CompleteSignUpInput {
-    pub email: String,
-    pub code: String,
-    pub password: String,
+    pub email: Option<String>,
+    pub phone: Option<String>,
+    /// A value typed in the sign-in box (email or phone), when you do not split it yourself.
+    pub identifier: Option<String>,
+    pub code: Option<String>,
+    pub password: Option<String>,
+    pub username: Option<String>,
     pub name: Option<String>,
     pub profile: Option<BTreeMap<String, Value>>,
+    /// Required for a username-only sign-up.
+    pub country: Option<String>,
 }
 
 /// A random PKCE code verifier (43 characters) and its S256 challenge, for the hosted pages.
@@ -77,7 +85,12 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
     }
 
     /// Posts, following one `wrong_region` answer. Returns the answer and the host that gave it.
-    pub(crate) async fn post_following_region<T: serde::de::DeserializeOwned>(&self, host: String, name: &str, body: &Value) -> Result<(T, String), Error> {
+    pub(crate) async fn post_following_region<T: serde::de::DeserializeOwned>(
+        &self,
+        host: String,
+        name: &str,
+        body: &Value,
+    ) -> Result<(T, String), Error> {
         match self.send(&host, name, &[], Some(body)).await {
             Ok(v) => Ok((v, host)),
             Err(e) => match self.wrong_region_host(&e) {
@@ -129,7 +142,33 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
         let (_, host): (Value, String) =
             self.post_following_region(first, op!("client.sign_up.start"), &json!({ "email": email, "country": country })).await?;
         self.email_hosts.lock().await.insert(email.trim().to_lowercase(), host);
-        Ok(SignUpResult { status: "verification_sent".into() })
+        Ok(SignUpResult { status: "verification_sent".into(), channel: Some("email".into()) })
+    }
+
+    /// [`FoxLoginFrontend::start_sign_up`] for an email **or a phone number** typed in one box:
+    /// an email is sent as `email`, a phone (E.164) as `phone` (code by SMS), anything else as
+    /// `identifier`. Resolves to `{status: "verification_sent", channel}`.
+    pub async fn start_sign_up_with_identifier(&self, identifier: &str, country: &str) -> Result<SignUpResult, Error> {
+        let (kind, value) = self.classify_identifier(identifier).await;
+        let (mut body, key, channel) = match kind {
+            IdentifierKind::Email => (json!({ "email": value }), value.to_lowercase(), "email"),
+            IdentifierKind::Phone => (json!({ "phone": value }), format!("phone:{value}"), "phone"),
+            _ => (json!({ "identifier": identifier.trim() }), format!("username:{}", value.to_lowercase()), "email"),
+        };
+        body["country"] = json!(country);
+        let first = self.host_for_new_account(&self.region_for_country(country).await).await;
+        let (answer, host): (Value, String) = self.post_following_region(first, op!("client.sign_up.start"), &body).await?;
+        self.email_hosts.lock().await.insert(key, host);
+        let channel = answer.get("channel").and_then(Value::as_str).unwrap_or(channel).to_string();
+        Ok(SignUpResult { status: "verification_sent".into(), channel: Some(channel) })
+    }
+
+    /// Step 2 for an email or phone typed in one box (see
+    /// [`FoxLoginFrontend::start_sign_up_with_identifier`]): `{status: "code_valid"}`.
+    pub async fn check_sign_up_code_for_identifier(&self, identifier: &str, code: &str) -> Result<CodeSentResult, Error> {
+        let (mut body, host) = self.identifier_body(identifier).await?;
+        body["code"] = json!(code);
+        self.send(&host, op!("client.sign_up.code"), &[], Some(&body)).await
     }
 
     /// Step 2: is the emailed code right? `{status: "code_valid"}`. The code stays usable for
@@ -141,10 +180,41 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
     }
 
     /// Step 3: creates the account with the code, the password and the profile, and signs in.
+    /// For a username-only sign-up give `username` and `country` and no code (the request goes
+    /// to the region of `country`).
     pub async fn complete_sign_up(&self, input: CompleteSignUpInput) -> Result<SignInResult, Error> {
         check_profile_phone(input.profile.as_ref())?;
-        let host = self.host_for_email(&input.email).await?;
-        let mut body = json!({ "email": input.email, "code": input.code, "password": input.password });
+        let given = |v: &Option<String>| v.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+        let (mut body, host) = if let Some(email) = given(&input.email) {
+            let host = self.host_for_email(&email).await?;
+            (json!({ "email": email }), host)
+        } else if let Some(phone) = given(&input.phone) {
+            let host = self.host_for_phone(&phone).await?;
+            (json!({ "phone": phone }), host)
+        } else if let Some(identifier) = given(&input.identifier) {
+            self.identifier_body(&identifier).await?
+        } else {
+            let username = given(&input.username).ok_or_else(|| {
+                local_field_error("missing_identifier", "email", "Enter an email address, a phone number or a username.")
+            })?;
+            let host = match given(&input.country) {
+                Some(country) => self.host_for_new_account(&self.region_for_country(&country).await).await,
+                None => self.host_for_username(&username).await?,
+            };
+            (json!({}), host)
+        };
+        if let Some(code) = given(&input.code) {
+            body["code"] = json!(code);
+        }
+        if let Some(password) = input.password.filter(|p| !p.is_empty()) {
+            body["password"] = json!(password);
+        }
+        if let Some(username) = given(&input.username) {
+            body["username"] = json!(username);
+        }
+        if let Some(country) = given(&input.country) {
+            body["country"] = json!(country);
+        }
         if let Some(name) = input.name {
             body["name"] = json!(name);
         }

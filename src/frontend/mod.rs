@@ -4,7 +4,10 @@
 //! [`FoxLoginFrontend`] is the core client (cargo feature `frontend`): configuration, sign-up
 //! (one call and in steps), password and email-code sign-in, password reset, the second sign-in
 //! step with a code ([`FoxLoginFrontend::verify_mfa`]), tokens and refresh, profile, sign-out,
-//! locate / availability / IP check, the discovery document and `request(…)`.
+//! locate / availability / IP check, the discovery document and `request(…)`; sign-in with an
+//! email, phone or username ([`FoxLoginFrontend::sign_in_with_identifier`]), guest sign-up,
+//! the `requirements` step ([`FoxLoginFrontend::complete_requirements`]) and the user's own
+//! identifier management ([`FoxLoginFrontend::start_identifier_change`]).
 //!
 //! Every other feature is a module of functions that take the core client as first argument,
 //! behind its own cargo feature, so an application that does not turn a feature on does not
@@ -40,6 +43,7 @@
 //! every feature as a method, as in earlier versions.
 
 mod base;
+mod identifiers;
 mod steps;
 
 #[cfg(feature = "hosted")]
@@ -59,10 +63,17 @@ pub mod social;
 
 pub use base::{
     region_from_publishable_key, AuthState, FoxLoginFrontend, FoxLoginFrontendBuilder, MemoryStorage, SessionStorage, SignUpInput,
-    SignUpResult, UpdateProfileInput,
+    SignUpOutcome, SignUpResult, UpdateProfileInput,
+};
+pub use identifiers::{
+    IdentifierAction, IdentifierChange, IdentifierChangeInput, IdentifierChangeStep, IdentifierFactor, IdentifierFactors,
+    IdentifierList, IdentifierUpdate,
 };
 pub use steps::{create_pkce, CompleteSignUpInput};
 
 pub use crate::discovery::{DiscoveryDocument, RequestOptions};
 pub use crate::error::Error;
-pub use crate::types::{AppConfig, Availability, CodeSentResult, IpCheck, Pkce, SignInResult, User};
+pub use crate::types::{
+    AppConfig, Availability, CodeSentResult, Identifier, IdentifierKind, IdentifierSettings, IpCheck, Pkce, RequirementDetails,
+    RequirementVerify, Requirements, SignInResult, User,
+};
