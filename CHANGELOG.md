@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added: axum and actix-web integrations (cargo features, off by default)
+
+- Feature `axum`: `foxlogin::axum` with `require_auth`, `optional_auth` and `require_role`
+  middleware (for `axum::middleware::from_fn`) and the `FoxUser` / `OptionalFoxUser`
+  extractors.
+- Feature `actix-web`: `foxlogin::actix_web` with the same middleware (for `.wrap`) and
+  extractors.
+- Both answer `{"error": {"code", "message"}}` with `401` (no or bad token), `403`
+  (`requirements_pending`, `forbidden` without the role) or `503` (key set unreachable), and
+  read the token from `Authorization: Bearer`, else the `foxlogin_token` cookie.
+- Feature `server`: `FoxAuth` (a request's token, verified; for any framework),
+  `TokenVerifier`, `has_role` and `DEFAULT_COOKIE` in `foxlogin::server`.
+- axum and actix-web are optional dependencies: without their features nothing of them is
+  compiled. The default features are unchanged.
+
 ### Security fix (fox-operations#3960): `VerifyOptions::application_id` is required by default
 
 Every application in a region signs session tokens with the same region key, so a valid

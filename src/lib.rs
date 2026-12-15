@@ -10,6 +10,10 @@
 //! - **[`server`]** (feature `server`): your backend only. [`server::FoxLoginServer`] (the
 //!   management API; [`AdminClient`] is its old name) and [`server::verify_token`].
 //!
+//! - **Web frameworks** (features `axum`, `actix-web`, off by default): `foxlogin::axum` and
+//!   `foxlogin::actix_web`, middleware and extractors that verify a request's access token. The
+//!   framework is a dependency only when its feature is on.
+//!
 //! The all-in-one [`Client`] (feature `client`: the core plus every frontend feature) and the
 //! root re-exports of earlier versions stay. Default features: `client`, `server`, `admin`.
 //!
@@ -46,6 +50,12 @@ mod client;
 pub mod server;
 #[cfg(feature = "server")]
 mod verify;
+#[cfg(feature = "server")]
+mod server_auth;
+#[cfg(feature = "axum")]
+pub mod axum;
+#[cfg(feature = "actix-web")]
+pub mod actix_web;
 #[cfg(feature = "admin")]
 mod admin;
 
