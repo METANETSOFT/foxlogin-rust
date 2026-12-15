@@ -264,6 +264,7 @@ async fn new_error_codes_and_their_details_pass_through() {
     assert_eq!(error_codes::REQUIREMENTS_PENDING, "requirements_pending");
     assert_eq!(error_codes::LINK_STALE, "link_stale");
     assert_eq!(error_codes::IDENTIFIER_CHANGE_REQUIRED, "identifier_change_required");
+    assert_eq!(error_codes::IDENTIFIER_CHANGE_2FA_REQUIRED, "identifier_change_2fa_required");
     assert_eq!(error_codes::LABELS_NOT_ALLOWED, "labels_not_allowed");
     assert_eq!(error_codes::CUSTOM_FIELD_NOT_DELETABLE, "custom_field_not_deletable");
 }
@@ -471,8 +472,8 @@ async fn an_identifier_change_runs_its_steps() {
 
     let change = json!({ "change": {
         "id": "chg_1", "action": "add", "kind": "email",
-        "steps": [{ "step": "old_code", "done": false }, { "step": "factor", "done": false }, { "step": "new_code", "done": false }],
-        "factors": ["totp", "recovery_code"], "expires_at": "2026-12-13T01:00:00Z",
+        "steps": [{ "step": "factor", "done": false }, { "step": "new_code", "done": false, "sent": false }],
+        "factors": ["totp", "recovery_code"], "expires_at": "2026-12-16T01:00:00Z",
     }});
     mock.on("POST /v1/client/identifiers/changes", 201, change.clone()).await;
     let started = client
@@ -485,16 +486,22 @@ async fn an_identifier_change_runs_its_steps() {
         .await
         .unwrap();
     assert_eq!(started.id, "chg_1");
-    assert!(started.needs("old_code") && started.needs("factor") && started.needs("new_code"));
+    assert!(!started.needs("old_code") && started.needs("factor") && started.needs("new_code"));
     let sent = &mock.calls("POST /v1/client/identifiers/changes").await[0];
     assert_eq!(sent.body, json!({ "action": "add", "kind": "email", "value": "ece@anka.com" }));
     assert_eq!(sent.headers.get("authorization").unwrap(), "Bearer at1");
 
-    let mut after = change.clone();
-    after["change"]["steps"][0]["done"] = json!(true);
-    mock.on("POST /v1/client/identifiers/changes/chg_1/old_code", 200, after.clone()).await;
+    // Legacy: only changes started before 2026-12-15 carry an old_code step; the deprecated
+    // call keeps working for them.
+    let legacy = json!({ "change": {
+        "id": "chg_1", "action": "change", "kind": "email",
+        "steps": [{ "step": "old_code", "done": true }, { "step": "factor", "done": false }, { "step": "new_code", "done": false }],
+        "factors": ["totp", "recovery_code"], "expires_at": "2026-12-14T01:00:00Z",
+    }});
+    mock.on("POST /v1/client/identifiers/changes/chg_1/old_code", 200, legacy).await;
+    #[allow(deprecated)]
     let next = client.submit_identifier_change_old_code("chg_1", "111111").await.unwrap().unwrap();
-    assert!(!next.needs("old_code"));
+    assert!(!next.needs("old_code") && next.needs("factor"));
     assert_eq!(mock.calls("POST /v1/client/identifiers/changes/chg_1/old_code").await[0].body, json!({ "code": "111111" }));
 
     mock.on("POST /v1/client/identifiers/changes/chg_1/factor", 204, json!(null)).await;
@@ -522,6 +529,27 @@ async fn an_identifier_change_runs_its_steps() {
     mock.on("POST /v1/client/identifiers/changes", 423, err("identifiers_frozen", json!({}))).await;
     let e = client.start_identifier_change(IdentifierChangeInput::default()).await.unwrap_err();
     assert_eq!(e.code, error_codes::IDENTIFIERS_FROZEN);
+}
+
+#[tokio::test]
+async fn a_profile_identifier_change_needs_2fa() {
+    let mock = Mock::default();
+    let client = signed_in(&mock).await;
+    let details = json!({ "field": "phone", "factors": ["totp"], "steps": ["factor", "new_code"] });
+    mock.on("PATCH /v1/client/profile", 409, err(error_codes::IDENTIFIER_CHANGE_2FA_REQUIRED, details)).await;
+    let e = client
+        .update_profile(foxlogin::UpdateProfileInput {
+            profile: Some([("phone".to_string(), json!("+905321234567"))].into_iter().collect()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.status, 409);
+    assert!(e.is(error_codes::IDENTIFIER_CHANGE_2FA_REQUIRED));
+    assert_eq!(e.code, "identifier_change_2fa_required");
+    assert_eq!(e.details_str("field"), Some("phone"));
+    assert_eq!(e.details_strings("factors"), vec!["totp"]);
+    assert_eq!(e.details_strings("steps"), vec!["factor", "new_code"]);
 }
 
 #[tokio::test]

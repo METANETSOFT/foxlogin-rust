@@ -1110,15 +1110,16 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
     /// field is required. Errors: `field_not_editable`, `missing_field`, `invalid_field` (400),
     /// `field_taken` (409), with `details_str("field")` naming the field; `signed_out` (401)
     /// when nobody is signed in. Email, phone and username are identifiers: changing them here
-    /// answers `409 identifier_change_required` (use
-    /// [`FoxLoginFrontend::start_identifier_change`]). Works with a requirements token too (fill
+    /// answers `409 identifier_change_2fa_required` with `details` `field`, `factors` (the strong
+    /// factors the account has; empty: set one up first) and `steps` (`["factor", "new_code"]`)
+    /// (use [`FoxLoginFrontend::start_identifier_change`]). Works with a requirements token too (fill
     /// in `data_required` fields, then [`FoxLoginFrontend::complete_requirements`]).
     ///
     /// ```no_run
     /// # async fn run(client: &foxlogin::frontend::FoxLoginFrontend) -> Result<(), foxlogin::Error> {
     /// let user = client.update_profile(foxlogin::UpdateProfileInput {
     ///     name: Some("Ece".into()),
-    ///     profile: Some([("username".to_string(), serde_json::json!("ece"))].into_iter().collect()),
+    ///     profile: Some([("company".to_string(), serde_json::json!("Anka"))].into_iter().collect()),
     /// }).await?;
     /// # Ok(())
     /// # }

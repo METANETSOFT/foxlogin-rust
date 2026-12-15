@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Identifier changes need a strong second factor, not a code to the old value
+
+- New `error_codes::IDENTIFIER_CHANGE_2FA_REQUIRED` (`identifier_change_2fa_required`):
+  `update_profile` that would change email, phone or username now fails with `409
+  identifier_change_2fa_required` (was `identifier_change_required`) with `details` `field`,
+  `factors` (strong factors the account has; empty: set one up first) and `steps`
+  (`["factor", "new_code"]`). `identifier_change_required` stays the Management API code; the
+  application owner changes identifiers directly with `add_user_identifier` /
+  `update_user_identifier` / `delete_user_identifier` (no codes, no 2FA).
+- Identifier changes run `factor` then `new_code` (email, phone) or `factor` only (delete,
+  username); no code is sent to the old value.
+- **Deprecated:** `submit_identifier_change_old_code` is `#[deprecated]`. It keeps working, but
+  only changes started before 2026-12-15 carry a legacy `old_code` step.
+
 ### Security fix (fox-operations#3960): `VerifyOptions::application_id` is required by default
 
 Every application in a region signs session tokens with the same region key, so a valid

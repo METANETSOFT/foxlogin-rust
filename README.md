@@ -205,14 +205,23 @@ let change = client.start_identifier_change(IdentifierChangeInput {
     action: IdentifierAction::Change, kind: IdentifierKind::Email,
     identifier_id: Some("idn_1".into()), value: Some("new@b.com".into()),
 }).await?;
-if change.needs("old_code") { client.submit_identifier_change_old_code(&change.id, "111111").await?; }
 if change.needs("factor") { client.submit_identifier_change_factor(&change.id, IdentifierFactor::Totp("222222".into())).await?; }
 client.confirm_identifier_change(&change.id, Some("333333")).await?; // the stored user is updated
 ```
 
-A change needs a strong factor (authenticator, passkey or recovery code; never SMS or email):
-without one the server answers `403 strong_factor_required` (`details["factors"]`), except
-for an account adding its first verified email or phone. Also: `resend_identifier_change_code`,
+Email and phone: `factor` (authenticator, passkey or recovery code; never SMS or email), then
+`new_code` (sent to the new value once the factor is done). Deleting any identifier, or a
+username: `factor` only. No code goes to the old value. Without a strong factor the server
+answers `403 strong_factor_required` (`details["factors"]`), except for the first email or
+phone of an account with no verified channel, or a kind the application requires and the
+account lacks (then only `new_code`). `submit_identifier_change_old_code` is deprecated: only
+changes started before 2026-12-15 carry a legacy `old_code` step.
+
+`update_profile` refuses email, phone and username with `409 identifier_change_2fa_required`
+(`error_codes::IDENTIFIER_CHANGE_2FA_REQUIRED`; `details`: `field`, `factors`, `steps`
+`["factor", "new_code"]`). The Management API's user update still answers `409
+identifier_change_required`; the application owner changes identifiers directly with
+`add_user_identifier` / `update_user_identifier` / `delete_user_identifier` (no codes, no 2FA). Also: `resend_identifier_change_code`,
 `cancel_identifier_change`, `make_identifier_primary`, `identifier_change_passkey_options`,
 `dispute_identifier_change(token)` (from the "this wasn't me" link, no session needed; the
 identifiers are frozen, `423 identifiers_frozen`) and `restore_identifier_dispute`.
