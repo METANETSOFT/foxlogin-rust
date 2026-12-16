@@ -235,19 +235,16 @@ impl FoxLoginServer {
     /// # async fn run(admin: &foxlogin::FoxLoginServer) -> Result<(), foxlogin::Error> {
     /// admin
     ///     .update_application("app_123", foxlogin::UpdateApplicationInput {
-    ///         sign_in: Some(foxlogin::UpdateSignInSettings { username: Some(true) }),
+    ///         sign_in: Some(foxlogin::UpdateSignInSettings { username: Some(true), ..Default::default() }),
+    ///         block_disposable_email: Some(true),
+    ///         ..Default::default()
     ///     })
     ///     .await?;
     /// # Ok(())
     /// # }
     /// ```
     pub async fn update_application(&self, app_id: &str, input: UpdateApplicationInput) -> Result<Application, Error> {
-        let mut body = json!({});
-        if let Some(sign_in) = input.sign_in {
-            let mut s = json!({});
-            set_opt(&mut s, "username", sign_in.username);
-            body["sign_in"] = s;
-        }
+        let body = serde_json::to_value(&input).unwrap_or_else(|_| json!({}));
         self.call(op!("applications.update"), &[("app_id", app_id)], Some(&body)).await
     }
 
@@ -587,17 +584,199 @@ pub struct CreateApplicationInput {
     pub token_alg: Option<String>,
 }
 
-/// The payload for [`FoxLoginServer::update_application`]: only the fields set are sent.
-#[derive(Debug, Clone, Default)]
+/// The payload for [`FoxLoginServer::update_application`] (`ApplicationUpdateInput` of the
+/// API): only the fields set are sent. `Option<Option<T>>` fields send `null` for `Some(None)`.
+/// The [`serde_json::Value`] fields are sent as given, under the API's names (see the API
+/// reference for their keys).
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct UpdateApplicationInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Shown on the application's card; an empty string removes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Must equal the application's entry region (`422 region_immutable`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sector: Option<String>,
+    /// `"EdDSA"` or `"ML-DSA-44"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_alg: Option<String>,
+    /// `UserFieldsInput`: `{"fields": {...}, "custom": [...]}`; replaces the stored value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_fields: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identifiers: Option<UpdateIdentifierSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<UpdateSignInSettings>,
+    /// The password policy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<UpdatePasswordRules>,
+    /// The automatic lock of password sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lockout: Option<UpdateLockout>,
+    /// How long sessions last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<UpdateSessionRules>,
+    /// Refuse addresses of disposable e-mail services (`400 disposable_email`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_disposable_email: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password_reset: Option<UpdatePasswordReset>,
+    /// `{"default": url, "providers": {"google": url, ...}}`; `null` or `""` clears one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_in_redirects: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign_up: Option<UpdateSignUp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mfa: Option<UpdateMfaSettings>,
+    /// Replaces the whole list (at most 20).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_urls: Option<Vec<String>>,
+    /// The browser origins allowed to use the publishable key (at most 20). Replaces the list;
+    /// an empty list allows every origin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_origins: Option<Vec<String>>,
+    /// `AppSmsSettings`, merged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sms: Option<serde_json::Value>,
+    /// The look of the hosted sign-in pages (`display_name`, `logo_url`, `brand_color`, `theme`,
+    /// `terms_url`, `privacy_url`, `support_url`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosted: Option<serde_json::Value>,
+    /// `{"mode", "countries", "ip_check"}`; replaces the stored restriction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country_restriction: Option<serde_json::Value>,
+    /// `{"google": {"enabled", "mode", "client_id", "client_secret"}}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub providers: Option<serde_json::Value>,
+    /// `CaptchaInput`, merged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captcha: Option<serde_json::Value>,
+    /// Passkey settings (`enabled`, `rp_id`, `origins`, `hosted_pages`, `android_apps`,
+    /// `apple_apps`), merged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passkeys: Option<serde_json::Value>,
 }
 
-/// Sign-in settings for [`UpdateApplicationInput`].
-#[derive(Debug, Clone, Default)]
+/// Sign-in settings for [`UpdateApplicationInput`], merged into the stored value. At least one
+/// way to sign in must stay on (`422 no_sign_in_method`).
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct UpdateSignInSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email_code: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub magic_link: Option<bool>,
     /// Let people sign in with their username (needs the `username` user field on).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<bool>,
+    /// Chosen when the application is created; another value is `400 immutable_setting`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_same_email: Option<bool>,
+    /// `"foxlogin"` or `"api"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email_delivery: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sms: Option<bool>,
+    /// `"foxlogin"` or `"api"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sms_delivery: Option<String>,
+}
+
+/// Identifier settings for [`UpdateApplicationInput`]. The `multi_*` options need Pro or higher.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UpdateIdentifierSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_email: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_phone: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_username: Option<bool>,
+    /// Country calling code (digits, e.g. `"90"`); `Some(None)` removes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_calling_code: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_optional: Option<bool>,
+}
+
+/// The password policy for [`UpdateApplicationInput`].
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UpdatePasswordRules {
+    /// 8 to 128.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_length: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_digit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_mixed_case: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub require_symbol: Option<bool>,
+    /// Refuse passwords that appeared in a known data breach.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leaked_check: Option<bool>,
+}
+
+/// The automatic lock of password sign-in for [`UpdateApplicationInput`].
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UpdateLockout {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// 3 to 20.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
+    /// 1 to 1440.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_minutes: Option<u32>,
+    /// 1 to 1440.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_minutes: Option<u32>,
+}
+
+/// How long sessions last, for [`UpdateApplicationInput`].
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UpdateSessionRules {
+    /// 60 to 129600.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifetime_minutes: Option<u32>,
+    /// 5 to 43200; `Some(None)` sends `null`: no idle timeout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_minutes: Option<Option<u32>>,
+}
+
+/// Password reset settings for [`UpdateApplicationInput`].
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UpdatePasswordReset {
+    /// `"code"` or `"link"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// One of `redirect_urls`; `Some(None)` removes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_url: Option<Option<String>>,
+}
+
+/// Sign-up settings for [`UpdateApplicationInput`].
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UpdateSignUp {
+    /// `"public"` or `"invitation_only"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// Two-factor settings for [`UpdateApplicationInput`], merged into the stored value.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UpdateMfaSettings {
+    /// `"off"`, `"optional"` or `"required"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_codes: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sms: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<bool>,
 }
 
 /// The answer of [`FoxLoginServer::verify_token`] for a valid token.

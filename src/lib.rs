@@ -85,6 +85,11 @@ pub use verify::{
 
 #[cfg(feature = "admin")]
 pub use admin::{
+    UpdateIdentifierSettings, UpdateLockout, UpdateMfaSettings, UpdatePasswordReset, UpdatePasswordRules, UpdateSessionRules,
+    UpdateSignUp,
+};
+#[cfg(feature = "admin")]
+pub use admin::{
     AddIdentifierInput, AdminClient, AdminClientBuilder, Application, ApprovalRequest, BulkInvitationError, BulkInvitationItem,
     BulkInvitationsInput, BulkInvitationsResult, ClaimLink, CreateApplicationInput, CreateInvitationInput, CreateUserInput,
     FoxLoginServer, FoxLoginServerBuilder, IdentifierWriteResult, InvitationList, LinkVerification, ListInvitationsInput,

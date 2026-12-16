@@ -6,7 +6,10 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::Router;
-use foxlogin::{AdminClient, Client, CreateApplicationInput, SignInResult, UpdateApplicationInput, UpdateSignInSettings};
+use foxlogin::{
+    AdminClient, Client, CreateApplicationInput, SignInResult, UpdateApplicationInput, UpdateIdentifierSettings, UpdateLockout,
+    UpdateMfaSettings, UpdatePasswordReset, UpdatePasswordRules, UpdateSessionRules, UpdateSignInSettings, UpdateSignUp,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -270,7 +273,7 @@ async fn update_application_patches_sign_in_username() {
     let admin = AdminClient::builder("sk_live_eu_1").base_url(&base).build().unwrap();
 
     let app = admin
-        .update_application("app_1", UpdateApplicationInput { sign_in: Some(UpdateSignInSettings { username: Some(true) }) })
+        .update_application("app_1", UpdateApplicationInput { sign_in: Some(UpdateSignInSettings { username: Some(true), ..Default::default() }), ..Default::default() })
         .await
         .unwrap();
     assert_eq!(app.id, "app_1");
@@ -283,10 +286,69 @@ async fn update_application_patches_sign_in_username() {
     )
     .await;
     let err = admin
-        .update_application("app_1", UpdateApplicationInput { sign_in: Some(UpdateSignInSettings { username: Some(true) }) })
+        .update_application("app_1", UpdateApplicationInput { sign_in: Some(UpdateSignInSettings { username: Some(true), ..Default::default() }), ..Default::default() })
         .await
         .unwrap_err();
     assert_eq!((err.status, err.code.as_str()), (400, "username_field_off"));
+}
+
+#[tokio::test]
+async fn update_application_sends_every_set_field_and_omits_unset_ones() {
+    let mock = Mock::default();
+    let base = mock.start().await;
+    mock.on("PATCH /v1/applications/app_1", 200, application("EdDSA")).await;
+    let admin = AdminClient::builder("sk_live_eu_1").base_url(&base).build().unwrap();
+
+    admin
+        .update_application(
+            "app_1",
+            UpdateApplicationInput {
+                description: Some("Shop".into()),
+                identifiers: Some(UpdateIdentifierSettings {
+                    multi_email: Some(true),
+                    default_calling_code: Some(None),
+                    ..Default::default()
+                }),
+                sign_in: Some(UpdateSignInSettings { magic_link: Some(true), email_delivery: Some("api".into()), ..Default::default() }),
+                password: Some(UpdatePasswordRules { min_length: Some(10), require_symbol: Some(true), leaked_check: Some(false), ..Default::default() }),
+                lockout: Some(UpdateLockout { enabled: Some(true), max_attempts: Some(5), ..Default::default() }),
+                session: Some(UpdateSessionRules { idle_timeout_minutes: Some(None), ..Default::default() }),
+                block_disposable_email: Some(true),
+                password_reset: Some(UpdatePasswordReset { method: Some("link".into()), ..Default::default() }),
+                sign_up: Some(UpdateSignUp { mode: Some("invitation_only".into()) }),
+                mfa: Some(UpdateMfaSettings { policy: Some("required".into()), email: Some(true), ..Default::default() }),
+                redirect_urls: Some(vec!["https://a.example/cb".into()]),
+                allowed_origins: Some(vec![]),
+                hosted: Some(json!({ "theme": "dark" })),
+                passkeys: Some(json!({ "enabled": false })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    admin.update_application("app_1", UpdateApplicationInput::default()).await.unwrap();
+
+    let calls = mock.calls("PATCH /v1/applications/app_1").await;
+    assert_eq!(
+        calls[0].body,
+        json!({
+            "description": "Shop",
+            "identifiers": { "multi_email": true, "default_calling_code": null },
+            "sign_in": { "magic_link": true, "email_delivery": "api" },
+            "password": { "min_length": 10, "require_symbol": true, "leaked_check": false },
+            "lockout": { "enabled": true, "max_attempts": 5 },
+            "session": { "idle_timeout_minutes": null },
+            "block_disposable_email": true,
+            "password_reset": { "method": "link" },
+            "sign_up": { "mode": "invitation_only" },
+            "mfa": { "policy": "required", "email": true },
+            "redirect_urls": ["https://a.example/cb"],
+            "allowed_origins": [],
+            "hosted": { "theme": "dark" },
+            "passkeys": { "enabled": false }
+        })
+    );
+    assert_eq!(calls[1].body, json!({}));
 }
 
 #[tokio::test]

@@ -129,7 +129,7 @@ phone (`phone`, `phone_verified`) and a username, all listed in `User::identifie
 
 An application picks which identifiers its users have: `get_app_config().await?.identifiers`
 gives `email`, `phone` and `username`, each `"off"`, `"optional"` or `"required"` (`"on"` is
-read as `"optional"`), plus `guest` and `default_calling_code`. Take one sign-in box and call
+read as `"optional"`), plus `default_calling_code`. Take one sign-in box and call
 `sign_in_with_identifier`. It sends `{identifier, password}` and reads the box like the server
 does (`foxlogin::parse_identifier`): with `@` an email; `+` and digits (spaces, `-`, `(`, `)`,
 `.` ignored) a phone; with a `default_calling_code` a national number of 6+ digits is a phone
@@ -168,10 +168,12 @@ match client.sign_up(SignUpInput {
     }
     SignUpOutcome::Completed(result) => { /* username-only: signed in */ }
 }
-
-// Guest accounts (when `identifiers.guest` is on, else 403 guest_disabled):
-client.sign_up_as_guest("TR").await?;
 ```
+
+Guest accounts: there is no client-side guest sign-up. Your server creates an ordinary
+username account with the secret key (`create_user` with `username`, `password` and
+`country`, see "Server quick start") and the app signs in with
+`sign_in_with_identifier(username, password)`.
 
 ### Requirements
 
@@ -568,6 +570,12 @@ match admin.create_user("app_123", CreateUserInput {
     Err(e) if e.code == "email_exists" => println!("already exists as {:?}", e.details_str("user_id")),
     Err(e) => return Err(e),
 }
+
+// A guest account: username, password and country only (no email or phone). The app then
+// signs in with `sign_in_with_identifier("player_42", password)`.
+let guest = admin.create_user("app_123", CreateUserInput {
+    username: Some("player_42".into()), password: Some(password), country: "TR".into(), ..Default::default()
+}).await?;
 ```
 
 A secret key works only inside its own application, within the role you gave it (Full access,
@@ -621,7 +629,22 @@ admin.update_provider("app_123", "github", foxlogin::UpdateProviderInput {
 // Let people sign in with their username (needs the `username` user field on,
 // else 400 username_field_off).
 admin.update_application("app_123", foxlogin::UpdateApplicationInput {
-    sign_in: Some(foxlogin::UpdateSignInSettings { username: Some(true) }),
+    sign_in: Some(foxlogin::UpdateSignInSettings { username: Some(true), ..Default::default() }),
+    ..Default::default()
+}).await?;
+
+// Password policy, lockout, session lifetime, disposable e-mail blocking and the browser
+// origins of the publishable key. Every field of ApplicationUpdateInput has a field here
+// (UpdatePasswordRules, UpdateLockout, UpdateSessionRules, UpdateIdentifierSettings,
+// UpdatePasswordReset, UpdateSignUp, UpdateMfaSettings; user_fields, sms, hosted, captcha,
+// passkeys, providers, country_restriction and sign_in_redirects as JSON); unset ones are not sent.
+admin.update_application("app_123", foxlogin::UpdateApplicationInput {
+    password: Some(foxlogin::UpdatePasswordRules { min_length: Some(12), require_symbol: Some(true), ..Default::default() }),
+    lockout: Some(foxlogin::UpdateLockout { max_attempts: Some(5), lock_minutes: Some(30), ..Default::default() }),
+    session: Some(foxlogin::UpdateSessionRules { idle_timeout_minutes: Some(Some(120)), ..Default::default() }),
+    block_disposable_email: Some(true),
+    allowed_origins: Some(vec!["https://app.example.com".into()]),
+    ..Default::default()
 }).await?;
 
 // Users: search and filter (each `labels` entry is a `label=key:value` parameter)
@@ -724,7 +747,7 @@ Every failing call returns a `foxlogin::Error` (implements `std::error::Error`) 
 `status`, `code`, `message`, `retryable`, `retry_after` (seconds, from `Retry-After`), `region`
 and `details`. `foxlogin::error_codes` names the codes of the identifier features
 (`STRONG_FACTOR_REQUIRED`, `REQUIREMENTS_PENDING`, `IDENTIFIER_TAKEN`, `LAST_IDENTIFIER`,
-`IDENTIFIERS_FROZEN`, `LINK_STALE`, `GUEST_DISABLED`, `PLAN_LIMIT`, ...): `e.is(code)`, and
+`IDENTIFIERS_FROZEN`, `LINK_STALE`, `PLAN_LIMIT`, ...): `e.is(code)`, and
 `e.details_strings("factors")` reads a list in `details`.
 
 ## Testing

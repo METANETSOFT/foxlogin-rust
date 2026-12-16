@@ -202,7 +202,6 @@ async fn app_config_reads_identifier_modes_and_the_on_alias() {
     assert_eq!(ids.mode(IdentifierKind::Phone), "required");
     assert_eq!(ids.mode(IdentifierKind::Username), "optional", "\"on\" is read as optional");
     assert!(ids.is_enabled(IdentifierKind::Email));
-    assert!(ids.guest);
     assert_eq!(ids.default_calling_code.as_deref(), Some("90"));
     assert!(config.sign_in.sms);
     let username = &config.user_fields.fields["username"];
@@ -254,7 +253,6 @@ async fn new_error_codes_and_their_details_pass_through() {
         (422, error_codes::LAST_IDENTIFIER),
         (422, error_codes::REQUIRED_IDENTIFIER),
         (423, error_codes::IDENTIFIERS_FROZEN),
-        (403, error_codes::GUEST_DISABLED),
         (402, error_codes::PLAN_LIMIT),
     ] {
         mock.on("POST /v1/client/identifiers/changes", status, err(code, json!({}))).await;
@@ -328,17 +326,9 @@ async fn sign_up_checks_identifiers_locally() {
 }
 
 #[tokio::test]
-async fn guest_sign_up_and_username_complete_sign_up() {
+async fn username_complete_sign_up() {
     let mock = Mock::default();
     let (client, _) = client_for(&mock).await;
-    mock.on("POST /v1/client/sign_up/guest", 201, session("usr_eu_1")).await;
-    let r = client.sign_up_as_guest("DE").await.unwrap();
-    assert!(matches!(r, SignInResult::SignedIn { .. }));
-    assert_eq!(mock.calls("POST /v1/client/sign_up/guest").await[0].body, json!({ "country": "DE" }));
-
-    mock.on("POST /v1/client/sign_up/guest", 403, err("guest_disabled", json!({}))).await;
-    assert_eq!(client.sign_up_as_guest("DE").await.unwrap_err().code, error_codes::GUEST_DISABLED);
-
     mock.on("POST /v1/client/sign_up/complete", 200, session("usr_eu_2")).await;
     client
         .complete_sign_up(CompleteSignUpInput {
@@ -610,6 +600,35 @@ async fn create_user_sends_only_the_identifiers_given() {
     assert_eq!(body["phone_verified"], true);
     assert!(body.get("email").is_none());
     assert!(body.get("username").is_none());
+}
+
+/// Guests are ordinary username accounts your server creates: username, password and country,
+/// no email or phone.
+#[tokio::test]
+async fn create_user_with_username_password_and_country_only() {
+    let mock = Mock::default();
+    let base = mock.start().await;
+    mock.on("POST /v1/applications/app_1/users", 201, phone_user("usr_eu_1")).await;
+    let admin = AdminClient::builder("sk_live_eu_1").base_url(&base).build().unwrap();
+    admin
+        .create_user(
+            "app_1",
+            CreateUserInput {
+                username: Some("player_42".into()),
+                password: Some("s3cret-pw".into()),
+                country: "TR".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let body = &mock.calls("POST /v1/applications/app_1/users").await[0].body;
+    assert_eq!(body["username"], "player_42");
+    assert_eq!(body["password"], "s3cret-pw");
+    assert_eq!(body["country"], "TR");
+    assert!(body.get("email").is_none());
+    assert!(body.get("phone").is_none());
+    assert!(body.get("phone_verified").is_none());
 }
 
 #[tokio::test]

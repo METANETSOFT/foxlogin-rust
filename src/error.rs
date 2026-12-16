@@ -113,8 +113,6 @@ pub mod error_codes {
     /// `400`: end users cannot pick labels at sign-up; set them from your backend
     /// (`FoxLoginServer::set_labels`).
     pub const LABELS_NOT_ALLOWED: &str = "labels_not_allowed";
-    /// `403`: the application does not allow guest accounts.
-    pub const GUEST_DISABLED: &str = "guest_disabled";
     /// `400`: give at least one identifier (email, phone or username).
     pub const MISSING_IDENTIFIER: &str = "missing_identifier";
     /// `402`: the feature or the number needs a higher plan.

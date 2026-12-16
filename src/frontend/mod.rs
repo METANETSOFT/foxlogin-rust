@@ -5,8 +5,8 @@
 //! (one call and in steps), password and email-code sign-in, password reset, the second sign-in
 //! step with a code ([`FoxLoginFrontend::verify_mfa`]), tokens and refresh, profile, sign-out,
 //! locate / availability / IP check, the discovery document and `request(…)`; sign-in with an
-//! email, phone or username ([`FoxLoginFrontend::sign_in_with_identifier`]), guest sign-up,
-//! the `requirements` step ([`FoxLoginFrontend::complete_requirements`]) and the user's own
+//! email, phone or username ([`FoxLoginFrontend::sign_in_with_identifier`]), the
+//! `requirements` step ([`FoxLoginFrontend::complete_requirements`]) and the user's own
 //! identifier management ([`FoxLoginFrontend::start_identifier_change`]).
 //!
 //! Every other feature is a module of functions that take the core client as first argument,
