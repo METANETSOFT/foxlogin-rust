@@ -405,7 +405,7 @@ async fn mfa_required_is_returned_and_verify_mfa_finishes_the_sign_in() {
     let client = Client::builder("pk_live_eu_x").base_url(base_url).build().unwrap();
 
     let result = client.sign_in("a@b.com", "pw").await.unwrap();
-    let foxlogin::SignInResult::MfaRequired { mfa_token } = result else { panic!("expected MfaRequired") };
+    let foxlogin::SignInResult::MfaRequired { mfa_token, .. } = result else { panic!("expected MfaRequired") };
     assert_eq!(mfa_token, "mfa_abc");
     assert!(!client.state().await.signed_in);
 
@@ -441,13 +441,13 @@ async fn admin_sends_api_key_and_maps_409() {
     let admin = foxlogin::AdminClient::builder("fk_live_x").base_url(base_url).build().unwrap();
 
     let user = admin
-        .create_user("app_1", foxlogin::CreateUserInput { email: "a@b.com".into(), country: "DE".into(), ..Default::default() })
+        .create_user("app_1", foxlogin::CreateUserInput { email: Some("a@b.com".into()), country: "DE".into(), ..Default::default() })
         .await
         .unwrap();
     assert_eq!(user.id, "usr_eu_1");
 
     let err = admin
-        .create_user("app_1", foxlogin::CreateUserInput { email: "dup@b.com".into(), country: "DE".into(), ..Default::default() })
+        .create_user("app_1", foxlogin::CreateUserInput { email: Some("dup@b.com".into()), country: "DE".into(), ..Default::default() })
         .await
         .unwrap_err();
     assert_eq!(err.code, "email_exists");
@@ -615,8 +615,8 @@ async fn sign_up_sends_profile_and_field_errors_expose_details() {
     };
     client
         .sign_up(foxlogin::SignUpInput {
-            email: "a@b.com".into(),
-            password: "pw".into(),
+            email: Some("a@b.com".into()),
+            password: Some("pw".into()),
             country: "TR".into(),
             profile: profile("ayse"),
             ..Default::default()
@@ -627,8 +627,8 @@ async fn sign_up_sends_profile_and_field_errors_expose_details() {
 
     let err = client
         .sign_up(foxlogin::SignUpInput {
-            email: "b@b.com".into(),
-            password: "pw".into(),
+            email: Some("b@b.com".into()),
+            password: Some("pw".into()),
             country: "TR".into(),
             profile: profile("taken"),
             ..Default::default()
@@ -778,8 +778,8 @@ async fn multi_region_sign_up_goes_to_the_countrys_region_and_sign_in_to_the_add
 
     client
         .sign_up(foxlogin::SignUpInput {
-            email: "ayse@anka.com.tr".into(),
-            password: "correct horse battery".into(),
+            email: Some("ayse@anka.com.tr".into()),
+            password: Some("correct horse battery".into()),
             country: "tr".into(),
             ..Default::default()
         })
@@ -809,8 +809,8 @@ async fn multi_region_sign_up_goes_to_the_countrys_region_and_sign_in_to_the_add
     hits.lock().await.clear();
     fresh
         .sign_up(foxlogin::SignUpInput {
-            email: "mehmet@anka.com.tr".into(),
-            password: "correct horse battery".into(),
+            email: Some("mehmet@anka.com.tr".into()),
+            password: Some("correct horse battery".into()),
             country: "DE".into(),
             ..Default::default()
         })
@@ -825,8 +825,8 @@ async fn multi_region_sign_up_goes_to_the_countrys_region_and_sign_in_to_the_add
     hits.lock().await.clear();
     let err = fresh
         .sign_up(foxlogin::SignUpInput {
-            email: "not-an-email".into(),
-            password: "x".repeat(10),
+            email: Some("not-an-email".into()),
+            password: Some("x".repeat(10)),
             country: "DE".into(),
             ..Default::default()
         })
@@ -835,8 +835,8 @@ async fn multi_region_sign_up_goes_to_the_countrys_region_and_sign_in_to_the_add
     assert_eq!((err.code.as_str(), err.status, err.details_str("field")), ("invalid_email", 0, Some("email")));
     let err = fresh
         .sign_up(foxlogin::SignUpInput {
-            email: "a@b.co".into(),
-            password: "x".repeat(10),
+            email: Some("a@b.co".into()),
+            password: Some("x".repeat(10)),
             country: "DE".into(),
             profile: Some([("phone".to_string(), json!("0532 123"))].into_iter().collect()),
             ..Default::default()
@@ -966,7 +966,7 @@ async fn two_factor_required_by_the_application_setup_and_enable_with_the_mfa_to
     assert_eq!((err.code.as_str(), err.status), ("signed_out", 401));
 
     let r = client.sign_in("a@b.com", "pw").await.unwrap();
-    assert_eq!(r, foxlogin::SignInResult::MfaSetupRequired { mfa_token: "mfa_s1".into() });
+    assert_eq!(r, foxlogin::SignInResult::MfaSetupRequired { mfa_token: "mfa_s1".into(), factors: vec![] });
     assert!(!client.state().await.signed_in);
 
     let setup = client.setup_totp(Some("mfa_s1")).await.unwrap();
