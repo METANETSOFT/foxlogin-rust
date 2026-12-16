@@ -38,11 +38,11 @@ pub fn create_pkce() -> Result<Pkce, Error> {
     Ok(Pkce { code_verifier, code_challenge })
 }
 
-/// The region a token names (`prt_tr_…`, `fit_eu_…`), upper case.
+/// The region a token names (`prt_tr_…`, `prt_tr1_…`, `fit_eu_…`), lower case.
 pub(crate) fn region_of_token<'a>(token: &'a str, prefix: &str) -> Option<&'a str> {
     let rest = token.strip_prefix(prefix)?.strip_prefix('_')?;
-    let (region, _) = rest.split_once('_')?;
-    (region.len() == 2 && region.bytes().all(|b| b.is_ascii_lowercase())).then_some(region)
+    let (segment, _) = rest.split_once('_')?;
+    super::base::region_of_segment(segment)
 }
 
 pub(crate) fn check_profile_phone(profile: Option<&BTreeMap<String, Value>>) -> Result<(), Error> {
@@ -253,6 +253,11 @@ mod tests {
         assert_eq!(region_of_token("fit_eu_x_y", "fit"), Some("eu"));
         assert_eq!(region_of_token("prt_abc", "prt"), None);
         assert_eq!(region_of_token("fit_tr_abc", "prt"), None);
+        // Newer servers add a cell number after the region.
+        assert_eq!(region_of_token("prt_tr1_abc", "prt"), Some("tr"));
+        assert_eq!(region_of_token("fit_eu12_x", "fit"), Some("eu"));
+        assert_eq!(region_of_token("prt_t1_abc", "prt"), None);
+        assert_eq!(region_of_token("prt_eux_abc", "prt"), None);
     }
 
     #[test]

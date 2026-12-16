@@ -110,7 +110,7 @@ pub(crate) struct StoredSession {
 }
 
 /// The region the signed-in account lives in: the user's `region`, else the `rgn` claim of the
-/// access token, else the region in the user id (`usr_tr_…`). `None` when none names one.
+/// access token, else the region in the user id (`usr_tr_…` or `usr_tr1_…`). `None` when none names one.
 fn account_region(s: &StoredSession) -> Option<String> {
     let region = s.user.region.trim();
     if !region.is_empty() {
@@ -121,7 +121,15 @@ fn account_region(s: &StoredSession) -> Option<String> {
     }
     let rest = s.user.id.strip_prefix("usr_")?;
     let (r, _) = rest.split_once('_')?;
-    (r.len() == 2 && r.bytes().all(|b| b.is_ascii_lowercase())).then(|| r.to_ascii_uppercase())
+    region_of_segment(r).map(|r| r.to_ascii_uppercase())
+}
+
+/// The region in one id segment: `eu` (older servers) or `eu1` (newer servers add a cell
+/// number after the region) both name `eu`. `None` for anything else.
+pub(crate) fn region_of_segment(segment: &str) -> Option<&str> {
+    let region = segment.get(..2)?;
+    let cell = &segment[2..];
+    (region.bytes().all(|b| b.is_ascii_lowercase()) && cell.bytes().all(|b| b.is_ascii_digit())).then_some(region)
 }
 
 /// The `rgn` claim of a JWT (read, not verified); `None` when it has none.
@@ -1582,4 +1590,22 @@ pub(crate) fn requirements_error(r: &Requirements) -> Error {
 
 pub(crate) fn signed_out() -> Error {
     Error::local("signed_out", "Sign in first.").with_status(401)
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::region_of_segment;
+
+    #[test]
+    fn region_of_segment_reads_old_and_new_user_ids() {
+        // usr_eu_… (older servers) and usr_eu1_… (newer servers: region, then cell number).
+        assert_eq!(region_of_segment("eu"), Some("eu"));
+        assert_eq!(region_of_segment("eu1"), Some("eu"));
+        assert_eq!(region_of_segment("tr12"), Some("tr"));
+        assert_eq!(region_of_segment("e1"), None);
+        assert_eq!(region_of_segment("eux"), None);
+        assert_eq!(region_of_segment("8f2c91a7"), None);
+        assert_eq!(region_of_segment("EU"), None);
+        assert_eq!(region_of_segment("é"), None);
+    }
 }
