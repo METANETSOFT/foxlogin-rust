@@ -535,30 +535,56 @@ For tests or air-gapped setups, `StaticKeySource::new().with_key(kid, ed25519_by
 `.with_ml_dsa_44_key(kid, ml_dsa_bytes)` or `StaticKeySource::from_jwks(json)` replace the
 JWKS fetch: `VerifyOptions::default().keys(source)`.
 
-### axum middleware
+### Web frameworks: axum and actix-web
 
-```rust
-use axum::extract::Request;
-use axum::http::StatusCode;
-use axum::middleware::Next;
-use axum::response::Response;
-use foxlogin::{verify_token, SessionClaims, VerifyOptions};
+The cargo features `axum` and `actix-web` (off by default) add middleware and extractors that
+verify the token of each request. The framework is a dependency of `foxlogin` only when its
+feature is on, so a backend that uses neither never compiles them:
 
-async fn require_foxlogin_auth(mut req: Request, next: Next) -> Result<Response, StatusCode> {
-    let token = req
-        .headers()
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-
-    let opts = VerifyOptions::default().application_id(std::env::var("FOXLOGIN_APPLICATION_ID").unwrap_or_default());
-    let claims: SessionClaims = verify_token(token, &opts).await.map_err(|_| StatusCode::UNAUTHORIZED)?;
-
-    req.extensions_mut().insert(claims);
-    Ok(next.run(req).await)
-}
+```toml
+foxlogin = { version = "0.11.0-beta.2", default-features = false, features = ["axum"] }      # or "actix-web"
 ```
+
+Both read the token from `Authorization: Bearer …`, else from the `foxlogin_token` cookie
+(`FoxAuth::cookie_name(None)` reads the header only), and answer errors as
+`{"error": {"code", "message"}}`: `401 signed_out` (no token), `401 invalid_token` /
+`wrong_application`, `403 requirements_pending`, `403 forbidden` (no role), `503` when the key
+set cannot be read. A role is a value of the user's `roles` (or `role`) label, which your
+backend sets with the Management API (`foxlogin::server::has_role`).
+
+```rust,ignore
+// axum 0.8
+use axum::{middleware::from_fn, routing::get, Router};
+use foxlogin::axum::{optional_auth, require_auth, require_role, FoxUser, OptionalFoxUser};
+use foxlogin::server::{FoxAuth, VerifyOptions};
+
+let auth = FoxAuth::new(VerifyOptions::new().application_id("app_123"));
+let app: Router = Router::new()
+    .route("/api/me", get(|FoxUser(user): FoxUser| async move { user.sub }))
+    .route("/api/admin", get(admin).layer(from_fn(require_role("admin")))) // 403 without the role
+    .layer(from_fn(require_auth(auth))); // 401 without a valid token
+// optional_auth(auth) always goes on; handlers take OptionalFoxUser (Option<SessionClaims>).
+```
+
+```rust,ignore
+// actix-web 4
+use actix_web::{web, App};
+use foxlogin::actix_web::{require_auth, require_role, FoxUser};
+use foxlogin::server::{FoxAuth, VerifyOptions};
+
+let auth = FoxAuth::new(VerifyOptions::new().application_id("app_123"));
+App::new().service(
+    web::scope("/api")
+        .wrap(require_auth(auth))
+        .route("/me", web::get().to(|FoxUser(user): FoxUser| async move { user.sub }))
+        .service(web::resource("/admin").wrap(require_role("admin")).to(admin)),
+);
+```
+
+`FoxUser` / `OptionalFoxUser` also work without the middleware when the `FoxAuth` is an
+`axum::Extension` (axum) or app data (actix-web). For another framework, call
+`FoxAuth::authenticate(authorization_header, cookie_header)` (feature `server`, no framework):
+it returns the claims or the `Error` with the status to answer.
 
 ### Admin (management API)
 

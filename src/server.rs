@@ -6,6 +6,9 @@
 //! - [`verify_token`]: checks a Fox Login access token (EdDSA or ML-DSA-44, by `kid`) and returns
 //!   its claims; a restricted `requirements` token (claim `req`) is refused with `403
 //!   requirements_pending`. [`require_fresh_auth`] checks a recent sign-in or step-up.
+//! - [`FoxAuth`]: reads a request's token (`Authorization: Bearer`, else the `foxlogin_token`
+//!   cookie) and verifies it, for any web framework; the `axum` and `actix-web` features build
+//!   middleware and extractors on it ([`has_role`] checks a `roles`/`role` label).
 //!
 //! Never ship this module's keys to a browser or an app.
 //!
@@ -36,6 +39,8 @@ pub use crate::verify::{
     require_fresh_auth, verify_token, FreshAuthOptions, JwksKeySource, KeySource, SessionClaims, StaticKeySource, TokenAlgorithm,
     VerificationKey, VerifyOptions, DEFAULT_JWKS_URL, ISSUER,
 };
+
+pub use crate::server_auth::{has_role, FoxAuth, TokenVerifier, VerifyFuture, DEFAULT_COOKIE};
 
 pub use crate::discovery::{DiscoveryDocument, RequestOptions};
 pub use crate::error::{error_codes, Error};
