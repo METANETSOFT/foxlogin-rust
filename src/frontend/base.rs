@@ -1010,18 +1010,6 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
         self.finish_sign_in_response(response, host).await.map(SignUpOutcome::Completed)
     }
 
-    /// Creates a guest account (no email, phone or password; the user gets a `guest-…`
-    /// username) in the region of `country` and signs in. Needs guest accounts on for the
-    /// application ([`IdentifierSettings::guest`](crate::IdentifierSettings::guest)), else
-    /// `403 guest_disabled`. The user can add an email or phone later with
-    /// [`FoxLoginFrontend::start_identifier_change`].
-    pub async fn sign_up_as_guest(&self, country: &str) -> Result<SignInResult, Error> {
-        let first = self.host_for_new_account(&self.region_for_country(country).await).await;
-        let body = json!({ "country": country });
-        let (response, host): (SignInResponse, String) = self.post_following_region(first, op!("client.sign_up.guest"), &body).await?;
-        self.finish_sign_in_response(response, host).await
-    }
-
     /// The application's public configuration: name, region, which sign-in methods are on, the
     /// providers, the user fields the sign-up form should show (off / optional / required) and
     /// the regions. Fetched once and cached; a failed fetch is not cached.

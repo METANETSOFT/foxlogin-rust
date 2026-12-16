@@ -581,14 +581,14 @@ async fn token_verification_uses_the_documents_key_sets_and_issuer() {
     doc["issuer"] = json!("https://id.staging.foxlogin.app");
     api.serve_doc(doc.clone(), None, 300).await;
 
-    let opts = VerifyOptions::new().discovery_url(&api.url);
+    let opts = VerifyOptions::new().discovery_url(&api.url).multi_app(true);
     let claims = foxlogin::verify_token(&sign(&eu_key, "eu-v1", "https://id.staging.foxlogin.app"), &opts).await.unwrap();
     assert_eq!(claims.sub, "usr_us_1");
     // The built-in issuer is not this deployment's.
     let err = foxlogin::verify_token(&sign(&eu_key, "eu-v1", "https://api.foxlogin.app"), &opts).await.unwrap_err();
     assert_eq!(err.code, "invalid_token");
     // `issuer` wins over the document.
-    let pinned = VerifyOptions::new().discovery_url(&api.url).issuer("https://api.foxlogin.app");
+    let pinned = VerifyOptions::new().discovery_url(&api.url).issuer("https://api.foxlogin.app").multi_app(true);
     foxlogin::verify_token(&sign(&eu_key, "eu-v1", "https://api.foxlogin.app"), &pinned).await.unwrap();
 
     // US opens: only in the next document. A US token's unknown kid refreshes the document.
@@ -612,7 +612,7 @@ async fn one_key_set_down_does_not_fail_verification() {
     tr.route("GET /.well-known/jwks.json", 200, jwk(&tr_key, "tr-v1")).await;
     api.serve_doc(document(&api.url, &eu.url, &[("TR", &tr.url)]), None, 300).await;
 
-    let opts = VerifyOptions::new().discovery_url(&api.url);
+    let opts = VerifyOptions::new().discovery_url(&api.url).multi_app(true);
     foxlogin::verify_token(&sign(&tr_key, "tr-v1", "https://api.foxlogin.app"), &opts).await.unwrap();
 }
 
@@ -622,7 +622,7 @@ async fn an_explicit_jwks_url_skips_discovery() {
     let keys = Stub::start().await;
     let key = SigningKey::from_bytes(&[3u8; 32]);
     keys.route("GET /keys", 200, jwk(&key, "k1")).await;
-    let opts = VerifyOptions::new().jwks_url(format!("{}/keys", keys.url));
+    let opts = VerifyOptions::new().jwks_url(format!("{}/keys", keys.url)).multi_app(true);
     foxlogin::verify_token(&sign(&key, "k1", "https://api.foxlogin.app"), &opts).await.unwrap();
     assert!(keys.discovery_fetches().await.is_empty());
 }

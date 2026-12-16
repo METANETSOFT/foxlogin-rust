@@ -460,10 +460,9 @@ pub struct AppConfig {
     /// Whether passkeys are on. Missing on older servers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkeys: Option<PasskeySettings>,
-    /// Which sign-in identifiers sign-up takes (off / optional / required), guest accounts and
-    /// the calling code the sign-in box adds to a national number. Missing on older servers
-    /// (email only). Replaces `label_groups`, which the server no longer sends: end users do
-    /// not pick labels.
+    /// Which sign-in identifiers sign-up takes (off / optional / required) and the calling code
+    /// the sign-in box adds to a national number. Missing on older servers (email only).
+    /// Replaces `label_groups`, which the server no longer sends: end users do not pick labels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identifiers: Option<IdentifierSettings>,
 }
@@ -480,9 +479,6 @@ pub struct IdentifierSettings {
     /// `"off"`, `"optional"` or `"required"`.
     #[serde(default = "mode_off")]
     pub username: String,
-    /// Guest accounts are on: [`FoxLoginFrontend::sign_up_as_guest`](crate::frontend::FoxLoginFrontend::sign_up_as_guest).
-    #[serde(default)]
-    pub guest: bool,
     /// Country calling code (digits, e.g. `"90"`) that turns a national number typed in the
     /// sign-in box into E.164 (see [`parse_identifier`](crate::parse_identifier)).
     #[serde(default, skip_serializing_if = "Option::is_none")]

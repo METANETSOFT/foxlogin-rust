@@ -241,15 +241,15 @@ async fn verify_token_picks_the_key_by_kid_and_accepts_both_algorithms() {
     assert_eq!((err.code.as_str(), err.status), ("wrong_application", 401));
 
     // The application's algorithm, when known, refuses the other one.
-    let pinned = VerifyOptions::default().keys(keys.clone()).algorithm(TokenAlgorithm::MlDsa44);
+    let pinned = VerifyOptions::default().keys(keys.clone()).algorithm(TokenAlgorithm::MlDsa44).application_id("app_1");
     assert!(foxlogin::verify_token(&pq_token, &pinned).await.is_ok());
     assert_eq!(foxlogin::verify_token(&ed_token, &pinned).await.unwrap_err().code, "invalid_token");
-    let pinned = VerifyOptions::default().keys(keys).algorithm(TokenAlgorithm::EdDSA);
+    let pinned = VerifyOptions::default().keys(keys).algorithm(TokenAlgorithm::EdDSA).application_id("app_1");
     assert_eq!(foxlogin::verify_token(&pq_token, &pinned).await.unwrap_err().code, "invalid_token");
 
     // A key source that serves only Ed25519 keys refuses ML-DSA-44 tokens.
     let ed_only = StaticKeySource::new().with_key(fx.kid.clone(), &ed.verifying_key().to_bytes());
-    let err = foxlogin::verify_token(&pq_token, &VerifyOptions::default().keys(ed_only)).await.unwrap_err();
+    let err = foxlogin::verify_token(&pq_token, &VerifyOptions::default().keys(ed_only).application_id("app_1")).await.unwrap_err();
     assert_eq!(err.code, "invalid_token");
 }
 
@@ -274,7 +274,7 @@ async fn jwks_key_source_reads_both_key_types_and_does_not_refetch_at_once_for_a
     let mock = Mock::default();
     mock.on("GET /.well-known/jwks.json", 200, serde_json::from_str(&jwks(&fx, "eu-v1", &ed)).unwrap()).await;
     let base = mock.start().await;
-    let opts = VerifyOptions::default().jwks_url(format!("{base}/.well-known/jwks.json"));
+    let opts = VerifyOptions::default().jwks_url(format!("{base}/.well-known/jwks.json")).application_id("app_1");
 
     let pq = sign_ml_dsa(&fx, &json!({ "alg": "ML-DSA-44", "kid": fx.kid }), &good_claims());
     let ed_token = sign_ed(&ed, &json!({ "alg": "EdDSA", "kid": "eu-v1" }), &good_claims());

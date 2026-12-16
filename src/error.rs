@@ -113,8 +113,6 @@ pub mod error_codes {
     /// `400`: end users cannot pick labels at sign-up; set them from your backend
     /// (`FoxLoginServer::set_labels`).
     pub const LABELS_NOT_ALLOWED: &str = "labels_not_allowed";
-    /// `403`: the application does not allow guest accounts.
-    pub const GUEST_DISABLED: &str = "guest_disabled";
     /// `400`: give at least one identifier (email, phone or username).
     pub const MISSING_IDENTIFIER: &str = "missing_identifier";
     /// `402`: the feature or the number needs a higher plan.
@@ -127,6 +125,11 @@ pub mod error_codes {
     pub const INVALID_PHONE: &str = "invalid_phone";
     /// `400`: not a valid username (3 to 32 letters, digits, `_`, `.`, `-`).
     pub const INVALID_USERNAME: &str = "invalid_username";
+    /// `401`: `VerifyOptions::application_id` (or `VerifyOptions::multi_app`) was not set
+    /// before calling [`crate::verify_token`]. Every application in a region signs with the
+    /// same region key, so a valid signature alone never says which application issued a
+    /// token (fox-operations#3960).
+    pub const MISSING_APPLICATION_ID: &str = "missing_application_id";
 }
 
 /// Mirrors the wire format: `{"error": {"code", "message", "region", "retryable", "details"}}`.

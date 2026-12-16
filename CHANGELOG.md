@@ -4,19 +4,54 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Application update carries every setting
+
+- `UpdateApplicationInput` carries every setting `PATCH /v1/applications/{app_id}` accepts,
+  among them `password`, `lockout`, `session`, `block_disposable_email` and `allowed_origins`
+  (replaces the list; an empty list allows every origin). `None` fields are not sent.
+
+### Security fix (fox-operations#3960): `VerifyOptions::application_id` is required by default
+
+Every application in a region signs session tokens with the same region key, so a valid
+signature alone never proved which application issued a token. Before this change,
+`verify_token` only compared the token's application when a caller explicitly set
+`VerifyOptions::application_id` — the default accepted *any* application's token. A free
+account could mint a token on its own application, set labels like `{"role": "admin"}` or a
+spoofed `email`/`email_verified`, and a victim backend that forgot to call
+`.application_id(...)` would accept it: privilege escalation / account takeover across
+tenants. Fox Login's own servers were not affected.
+
+- **Breaking:** `verify_token` now returns `Error { code: "missing_application_id" }` (401) by
+  default unless `VerifyOptions::application_id` is set (recommended) or the caller explicitly
+  opts out with `VerifyOptions::multi_app(true)` for a backend that deliberately serves more
+  than one of its own applications and checks `SessionClaims::aud`/`SessionClaims::app` itself.
+- New `SessionClaims::aud` (the application a token was issued for, when the server sends it).
+  `verify_token` checks `aud`, falling back to the legacy `app` claim for tokens signed before
+  this change.
+
+### Removed
+
+- Guest sign-up: `FoxLoginFrontend::sign_up_as_guest` (`POST /v1/client/sign_up/guest`),
+  `IdentifierSettings::guest` (an `identifiers.guest` key from older servers is ignored),
+  `error_codes::GUEST_DISABLED` and the `client.sign_up.guest` built-in operation. Guests are
+  now ordinary username accounts your server creates with the secret key:
+  `create_user(app_id, CreateUserInput { username: Some(..), password: Some(..), country: "TR".into(), ..Default::default() })`
+  (no email or phone); the app then signs in with `sign_in_with_identifier(username, password)`.
+  `Identifier::source` may still be `"guest"` for older accounts.
+
 ### Added
 
 - Flexible sign-in identifiers (email, phone, username):
   - `User` has `phone`, `phone_verified`, `username`, `identifiers` (`Identifier`,
     `IdentifierKind`), `frozen` and `identifier_change`.
-  - `AppConfig::identifiers` (`IdentifierSettings`: `email`, `phone`, `username` modes, `guest`,
+  - `AppConfig::identifiers` (`IdentifierSettings`: `email`, `phone`, `username` modes,
     `default_calling_code`; `"on"` is read as `"optional"`), `SignInMethods::sms`,
     `CustomField::off_since`, `FieldRule::effective_mode` / `CustomField::effective_mode`.
   - `parse_identifier(typed, default_calling_code)`: the server's sign-in box rule.
   - `FoxLoginFrontend::host_for_identifier`, `send_identifier_code`,
     `sign_in_with_identifier_code`, `start_password_reset_for_identifier`,
     `confirm_password_reset_for_identifier`, `verify_sign_up_identifier`,
-    `start_sign_up_with_identifier`, `check_sign_up_code_for_identifier`, `sign_up_as_guest`.
+    `start_sign_up_with_identifier`, `check_sign_up_code_for_identifier`.
   - Identifier management for the signed-in user (`frontend::identifiers`): `list_identifiers`,
     `start_identifier_change`, `submit_identifier_change_old_code`,
     `identifier_change_passkey_options`, `submit_identifier_change_factor`,
@@ -29,7 +64,7 @@ All notable changes to this project are documented in this file.
     `requirements_token()`, `complete_requirements()`, `complete_requirements_with_token()`.
   - `error_codes` constants (`STRONG_FACTOR_REQUIRED`, `REQUIREMENTS_PENDING`, `LINK_STALE`,
     `IDENTIFIER_TAKEN`, `IDENTIFIER_CHANGE_REQUIRED`, `LAST_IDENTIFIER`, `REQUIRED_IDENTIFIER`,
-    `IDENTIFIERS_FROZEN`, `LABELS_NOT_ALLOWED`, `GUEST_DISABLED`, `MISSING_IDENTIFIER`,
+    `IDENTIFIERS_FROZEN`, `LABELS_NOT_ALLOWED`, `MISSING_IDENTIFIER`,
     `PLAN_LIMIT`, `CUSTOM_FIELD_NOT_DELETABLE`, `INVALID_EMAIL`, `INVALID_PHONE`,
     `INVALID_USERNAME`), `Error::is` and `Error::details_strings`.
   - Server: `FoxLoginServer::list_users` (`ListUsersInput` filters, among them
@@ -41,7 +76,7 @@ All notable changes to this project are documented in this file.
   - `SessionClaims::phone_number`, `phone_number_verified`, `preferred_username`, `req`.
   - Built-in operations for the new endpoints (`client.identifiers.*`,
     `client.requirements.complete`, `client.sign_in.code`, `client.sign_in.code.verify`,
-    `client.sign_up.guest`, `links.verify`, `users.identifiers.*`, `users.labels.set`,
+    `links.verify`, `users.identifiers.*`, `users.labels.set`,
     `users.list`, `users.unfreeze`).
 - Two entry points, frontend and server (SDK spec "Frontend and server split"):
   - `foxlogin::frontend` (cargo feature `frontend`) with the core client `FoxLoginFrontend`

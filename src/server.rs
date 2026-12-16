@@ -21,6 +21,10 @@
 //! ```
 
 pub use crate::admin::{
+    UpdateIdentifierSettings, UpdateLockout, UpdateMfaSettings, UpdatePasswordReset, UpdatePasswordRules, UpdateSessionRules,
+    UpdateSignUp,
+};
+pub use crate::admin::{
     AddIdentifierInput, AdminClient, AdminClientBuilder, Application, ApprovalRequest, BulkInvitationError, BulkInvitationItem,
     BulkInvitationsInput, BulkInvitationsResult, ClaimLink, CreateApplicationInput, CreateInvitationInput, CreateUserInput,
     FoxLoginServer, FoxLoginServerBuilder, IdentifierWriteResult, InvitationList, LinkVerification, ListInvitationsInput,
