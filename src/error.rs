@@ -101,9 +101,16 @@ pub mod error_codes {
     pub const REQUIREMENTS_PENDING: &str = "requirements_pending";
     /// `409`: the value belongs to another account.
     pub const IDENTIFIER_TAKEN: &str = "identifier_taken";
-    /// `409`: email, phone and username are changed with the identifier calls, not with a
-    /// profile or user update.
+    /// `409` (Management API, `PATCH /v1/applications/{app}/users/{user}`): email, phone and
+    /// username are changed with the user identifier calls
+    /// (`FoxLoginServer::add_user_identifier`, ...; no codes, no 2FA), not with a user update.
     pub const IDENTIFIER_CHANGE_REQUIRED: &str = "identifier_change_required";
+    /// `409` (end user, `update_profile`): email, phone and username change through the
+    /// identifier change calls with a strong second factor. `details`: `field` (`"email"`,
+    /// `"phone"`, `"username"`), `factors` (the strong factors the account has, e.g. `"totp"`,
+    /// `"passkey"`, `"recovery_code"`; empty: set one up first) and `steps`
+    /// (`["factor", "new_code"]`).
+    pub const IDENTIFIER_CHANGE_2FA_REQUIRED: &str = "identifier_change_2fa_required";
     /// `409`: the user's last identifier cannot be deleted.
     pub const LAST_IDENTIFIER: &str = "last_identifier";
     /// `409`: the last value of a kind the application requires cannot be deleted.

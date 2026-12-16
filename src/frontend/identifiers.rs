@@ -2,12 +2,16 @@
 //! add, change, delete, make primary, and dispute or restore a change. Part of the core client
 //! (cargo feature `frontend`).
 //!
-//! A change runs in steps the server lists in [`IdentifierChange::steps`]: `old_code` (a code
-//! sent to the value being changed, or to a verified channel), `factor` (an authenticator code,
-//! a recovery code or a passkey: never an SMS or email code) and `new_code` (a code sent to the
-//! new value once the others are done). Without an authenticator app, passkey or recovery codes
-//! the server answers `403 strong_factor_required` (`details["factors"]`), except when an
-//! account without a verified email or phone adds its first one (then only `new_code`).
+//! A change runs in steps the server lists in [`IdentifierChange::steps`]. Adding or changing an
+//! email or phone: `factor` (an authenticator code, a recovery code or a passkey: never an SMS
+//! or email code), then `new_code` (a code sent to the new value once the factor is done).
+//! Deleting any identifier, or adding or changing a username: `factor` only. No code goes to
+//! the old value: the strong factor proves the account. Without an authenticator app, passkey
+//! or recovery codes the server answers `403 strong_factor_required` (`details["factors"]`),
+//! except for the first email or phone of an account with no verified channel, or a kind the
+//! application requires and the account lacks (then only `new_code`; a username: nothing).
+//! Changes started before 2026-12-15 may still carry a legacy `old_code` step (the deprecated
+//! [`FoxLoginFrontend::submit_identifier_change_old_code`]).
 //!
 //! ```no_run
 //! # async fn run(fox: &foxlogin::frontend::FoxLoginFrontend) -> Result<(), foxlogin::Error> {
@@ -22,9 +26,6 @@
 //!         ..Default::default()
 //!     })
 //!     .await?;
-//! if change.needs("old_code") {
-//!     fox.submit_identifier_change_old_code(&change.id, "123456").await?;
-//! }
 //! if change.needs("factor") {
 //!     fox.submit_identifier_change_factor(&change.id, IdentifierFactor::Totp("654321".into())).await?;
 //! }
@@ -70,7 +71,8 @@ impl Default for IdentifierChangeInput {
     }
 }
 
-/// One step of an identifier change: `"old_code"`, `"factor"` or `"new_code"`.
+/// One step of an identifier change: `"factor"` or `"new_code"`. `"old_code"` is legacy: only
+/// changes started before 2026-12-15 carry it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentifierChangeStep {
     pub step: String,
@@ -179,7 +181,8 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
     }
 
     /// Starts adding, changing or deleting an identifier (`POST /v1/client/identifiers/changes`).
-    /// When the change needs it, the `old_code` is sent at once. Errors: `403
+    /// Steps: `factor` then `new_code` (email, phone) or `factor` only (delete, username).
+    /// Errors: `403
     /// strong_factor_required`, `423 identifiers_frozen`, `409 last_identifier` /
     /// `required_identifier`, `402 plan_limit`, `400 invalid_email` / `invalid_phone` /
     /// `invalid_username`. A value of another account is answered like a free one until the
@@ -196,8 +199,11 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
         change_of(decode_optional(&bytes)?)?.ok_or_else(|| Error::local("invalid_response", "the answer holds no change"))
     }
 
-    /// The code sent to the old value (step `old_code`). Returns the change when the server
-    /// sends it back.
+    /// The code sent to the old value (the legacy step `old_code`). Returns the change when the
+    /// server sends it back.
+    #[deprecated(
+        note = "the server no longer creates an old_code step; only identifier changes started before 2026-12-15 carry one. New changes run factor then new_code (email, phone) or factor only (delete, username)"
+    )]
     pub async fn submit_identifier_change_old_code(&self, change_id: &str, code: &str) -> Result<Option<IdentifierChange>, Error> {
         let bytes = self
             .restricted_call_bytes(op!("client.identifiers.changes.old_code"), &[("change_id", change_id)], Some(&json!({ "code": code })))
@@ -211,8 +217,8 @@ impl<S: SessionStorage> FoxLoginFrontend<S> {
         self.restricted_call(op!("client.identifiers.changes.passkey_options"), &[("change_id", change_id)], Some(&json!({}))).await
     }
 
-    /// The strong factor (step `factor`). Once `old_code` and `factor` are done, the server sends
-    /// the code to the new value. Returns the change when the server sends it back.
+    /// The strong factor (step `factor`). Once it is done, the server sends the code to the new
+    /// value (email, phone). Returns the change when the server sends it back.
     pub async fn submit_identifier_change_factor(
         &self,
         change_id: &str,
