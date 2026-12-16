@@ -18,7 +18,7 @@ or in `Cargo.toml`:
 
 ```toml
 [dependencies]
-foxlogin = "0.11.0-beta.2"
+foxlogin = "0.12"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -49,9 +49,9 @@ for `server`, the `jsonwebtoken` and `ml-dsa` dependencies) is not in your binar
 
 ```toml
 # An app that signs in with a password and Google, nothing else:
-foxlogin = { version = "0.11.0-beta.2", default-features = false, features = ["frontend", "social"] }
+foxlogin = { version = "0.12", default-features = false, features = ["frontend", "social"] }
 # A backend:
-foxlogin = { version = "0.11.0-beta.2", default-features = false, features = ["server"] }
+foxlogin = { version = "0.12", default-features = false, features = ["server"] }
 ```
 
 ```rust,ignore
@@ -542,7 +542,7 @@ verify the token of each request. The framework is a dependency of `foxlogin` on
 feature is on, so a backend that uses neither never compiles them:
 
 ```toml
-foxlogin = { version = "0.11.0-beta.2", default-features = false, features = ["axum"] }      # or "actix-web"
+foxlogin = { version = "0.12", default-features = false, features = ["axum"] }      # or "actix-web"
 ```
 
 Both read the token from `Authorization: Bearer …`, else from the `foxlogin_token` cookie

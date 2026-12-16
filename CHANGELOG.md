@@ -4,6 +4,21 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [0.12.0] — 16 December 2026
+
+Stable release of everything since 0.9.0 (the 0.10 and 0.11 betas below) plus: flexible
+sign-in identifiers (email, phone, username), sign-in requirements, identifier changes with a
+strong second factor, guest sign-up removed, the full application update, a security fix that
+makes `VerifyOptions::application_id` required by default (fox-operations#3960), and opt-in
+axum / actix-web integrations.
+
+### Fixed: region of new-style user ids
+
+- The region is read from both user id shapes: `usr_eu_…` (older servers) and `usr_eu1_…`
+  (newer servers add a cell number after the region). The same applies to region-bound tokens
+  such as `prt_tr1_…` and `fit_eu1_…`. Before, an id like `usr_eu1_…` named no region and calls
+  after sign-in went to the entry host.
+
 ### Application update carries every setting
 
 - `UpdateApplicationInput` carries every setting `PATCH /v1/applications/{app_id}` accepts,
