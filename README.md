@@ -40,7 +40,7 @@ for `server`, the `jsonwebtoken` and `ml-dsa` dependencies) is not in your binar
 | Module | Cargo feature | Functions |
 |---|---|---|
 | `foxlogin::frontend::social` | `social` | `google_sign_in_url`, `oauth_sign_in_url` (Microsoft, GitHub, Apple), `handle_redirect`, `exchange_google_code`, `complete_google_sign_up` |
-| `foxlogin::frontend::magic_link` | `magic-link` | `send_magic_link`, `handle_magic_link_redirect`, `sign_in_with_magic_link` |
+| `foxlogin::frontend::magic_link` | `magic-link` | `send_magic_link`, `handle_magic_link_redirect`, `sign_in_with_magic_link`, `sign_in_with_magic_link_code`, and the same calls with your own PKCE pair (`…_with_challenge`, `…_with_verifier`) |
 | `foxlogin::frontend::passkeys` | `passkeys` | `start_/finish_passkey_registration`, `list_passkeys`, `rename_passkey`, `delete_passkey`, `start_/finish_passkey_sign_in`, `start_/finish_passkey_mfa` |
 | `foxlogin::frontend::mfa` | `mfa` | `setup_totp`, `enable_totp`, `disable_totp`, `setup_sms_mfa`, `enable_sms_mfa`, `send_mfa_sms_code`, `send_sms_mfa_code`, `remove_sms_mfa`, `step_up` |
 | `foxlogin::frontend::sms` | `sms` | `send_sms_code`, `sign_in_with_sms` |
@@ -325,7 +325,7 @@ if !ip.sign_up_allowed { /* "Sign-up is not available in your country." */ }
 // The server refuses anyway with Error code "ip_country_not_allowed" (403).
 ```
 
-### Sign-up in steps, reset links, magic links and other providers
+### Sign-up in steps, reset links and other providers
 
 ```rust
 use foxlogin::{CompleteSignUpInput, OAuthSignInUrlInput};
@@ -342,11 +342,6 @@ client.start_password_reset_with_redirect("a@b.com", "https://app.example.com/re
 client.check_password_reset_link(&token).await?;            // is the link still good?
 client.confirm_password_reset_link(&token, "n3w-pass!").await?;
 
-// Magic link: the e-mail links back with `fox_magic` and `fox_region`.
-client.send_magic_link("a@b.com", "https://app.example.com/callback").await?;
-// On the callback page, `handle_redirect` signs the user in; it does not check the state,
-// because the link may be opened in another browser.
-
 // Google, Microsoft, GitHub or Apple:
 let url = client.oauth_sign_in_url(&OAuthSignInUrlInput {
     provider: "github".into(), redirect_uri: "https://app.example.com/callback".into(),
@@ -359,6 +354,57 @@ Any other provider fails with `invalid_provider` (status 0, `details["field"] ==
 `"passkey"`); `send_mfa_sms_code(&mfa_token)` sends the SMS code and
 `verify_mfa_with_factor(&mfa_token, code, "sms")` checks it. A signed-in user manages SMS
 two-factor with `setup_sms_mfa`, `enable_sms_mfa`, `send_sms_mfa_code` and `remove_sms_mfa`.
+
+### Magic links
+
+`send_magic_link` emails a sign-in link and a six-digit code. The link works once, for 15
+minutes, and only where it was asked for: the SDK makes a PKCE verifier, sends its challenge with
+the request and the verifier with the sign-in.
+
+**Desktop app, CLI, mobile app: one client per user.** The client keeps the verifier in its
+session storage. Give it a storage that lasts (your own `SessionStorage`), so a restarted app
+still finds it; the default keeps everything in memory.
+
+```rust
+let client = foxlogin::Client::builder("pk_live_eu_abc123").storage(storage).build()?;
+
+client.send_magic_link("a@b.com", "https://app.example.com/callback").await?;
+// The link opens that URL with `fox_magic` and `fox_region` in the query:
+let result = client.handle_redirect(&callback_url, None).await?;
+```
+
+Asking again keeps the verifier, so an earlier link still works.
+
+**Web backend: keep the verifier yourself.** One client instance must not be shared by several
+visitors with the stored verifier: they would all use the same one. Make a pair per visitor, keep
+the verifier in that visitor's own server-side session, and use a client per request (a client
+also holds the session of whoever signs in):
+
+```rust
+let pkce = foxlogin::create_pkce()?;
+visitor.insert("magic_verifier", &pkce.code_verifier); // the visitor's own server-side session
+client.send_magic_link_with_challenge("a@b.com", "https://app.example.com/callback", &pkce.code_challenge).await?;
+
+// On https://app.example.com/callback, with the verifier from that session:
+let result = client.handle_magic_link_redirect_with_verifier(&callback_url, &code_verifier).await?;
+```
+
+These calls store nothing. `sign_in_with_magic_link_with_verifier` and
+`sign_in_with_magic_link_code_with_verifier` take the verifier too.
+
+**The email was opened on another device.** The person types the six-digit code from the email
+where they asked for the link:
+
+```rust
+let result = client.sign_in_with_magic_link_code("a@b.com", "123456").await?;
+```
+
+`magic_link_not_started` (status 0, nothing is sent) means this client did not ask for a link, or
+asked more than 15 minutes ago: send a new one. A wrong code is `invalid_code`.
+
+**The link was opened somewhere else.** `handle_redirect` then fails with `link_other_browser`
+(400). Nobody is signed in and the link stays usable: tell the person to open it where they asked
+for it, or to enter the code there. Both codes are constants in `foxlogin::error_codes`.
 
 ### Passkeys
 
@@ -794,6 +840,7 @@ cargo test
 # each entry point and feature unit also builds alone:
 cargo build --no-default-features --features frontend
 cargo build --no-default-features --features frontend,passkeys
+cargo build --no-default-features --features magic-link
 cargo build --no-default-features --features server
 ```
 

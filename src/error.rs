@@ -96,6 +96,13 @@ pub mod error_codes {
     /// `410`: a link (magic link, reset, verification, invitation, dispute) was sent to a value
     /// the account no longer has, or the account is gone. Ask for a new one.
     pub const LINK_STALE: &str = "link_stale";
+    /// `400`: the magic link was opened where it was not asked for. Nobody is signed in and the
+    /// link stays usable: open it in the browser or app that asked, or enter the code from the
+    /// same email there.
+    pub const LINK_OTHER_BROWSER: &str = "link_other_browser";
+    /// Status `0`, nothing was sent: this client has no live magic-link verifier. It did not ask
+    /// for a link, or asked more than 15 minutes ago.
+    pub const MAGIC_LINK_NOT_STARTED: &str = "magic_link_not_started";
     /// `403`: the token is a restricted `requirements` token (claim `req`); it is not a sign-in.
     /// `details["requirements"]` says what is still owed.
     pub const REQUIREMENTS_PENDING: &str = "requirements_pending";
