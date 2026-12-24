@@ -4,6 +4,32 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+## [1.12.1] — 24 December 2026
+
+Fixes magic-link sign-in. Nothing breaks: existing code compiles and runs unchanged.
+
+### Fixed
+
+- Magic-link sign-in failed with `400 invalid_code_challenge` in 1.12.0 and earlier, because the
+  SDK did not send the PKCE challenge the server requires. `send_magic_link` now makes a verifier,
+  keeps it in the client's session storage for 15 minutes and sends its challenge;
+  `sign_in_with_magic_link`, `handle_magic_link_redirect` and `Client::handle_redirect` send the
+  verifier. Existing calls work without a change when the same client, or one with the same
+  storage, asks for the link and handles the return.
+
+### Added
+
+- `sign_in_with_magic_link_code`: sign in with the six-digit code from the same email when it was
+  opened on another device.
+- For web backends that keep the verifier per visitor, with the existing `create_pkce`:
+  `send_magic_link_with_challenge`, `sign_in_with_magic_link_with_verifier`,
+  `sign_in_with_magic_link_code_with_verifier` and `handle_magic_link_redirect_with_verifier`.
+  All are functions in `frontend::magic_link` and methods of `Client`.
+- `error_codes::LINK_OTHER_BROWSER` (`link_other_browser`): the link was opened where it was not
+  asked for. Nobody is signed in and the link stays usable.
+  `error_codes::MAGIC_LINK_NOT_STARTED` (`magic_link_not_started`): this client has no live
+  verifier.
+
 ## [1.12.0] — 16 December 2026
 
 First stable release. Same API as 0.12.0; from now on we follow semantic versioning (breaking

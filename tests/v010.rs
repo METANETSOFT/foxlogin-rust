@@ -436,16 +436,22 @@ async fn providers_magic_links_and_sms_as_a_second_factor() {
     let err = client.oauth_sign_in_url(&OAuthSignInUrlInput { provider: "facebook".into(), ..Default::default() }).unwrap_err();
     assert_eq!((err.code.as_str(), err.status, err.details_str("field")), ("invalid_provider", 0, Some("provider")));
 
-    // A magic link returns with fox_magic and fox_region and signs in without a state check.
+    // A magic link returns with fox_magic and fox_region; the state is not compared (the PKCE
+    // verifier binds the link to this client; see tests/magic_link.rs).
     mock.on("POST /v1/client/locate", 200, json!({ "region": "EU", "host": base })).await;
     mock.on("POST /v1/client/sign_in/magic_link", 202, json!({ "status": "link_sent" })).await;
     assert_eq!(client.send_magic_link("a@b.com", "https://app/cb").await.unwrap().status, "link_sent");
-    assert_eq!(mock.calls("POST /v1/client/sign_in/magic_link").await[0].body, json!({ "email": "a@b.com", "redirect_uri": "https://app/cb" }));
+    let sent = mock.calls("POST /v1/client/sign_in/magic_link").await[0].body.clone();
+    let challenge = sent["code_challenge"].as_str().unwrap().to_string();
+    assert_eq!(sent, json!({ "email": "a@b.com", "redirect_uri": "https://app/cb", "code_challenge": challenge }));
     mock.on("POST /v1/client/sign_in/magic_link/verify", 200, json!({ "status": "mfa_required", "mfa_token": "mfa_1", "factors": ["totp", "sms"] })).await;
     let r = client.handle_redirect("https://app/cb?fox_magic=fml_eu_1&fox_region=EU", Some("other-state")).await.unwrap();
     let Some(foxlogin::GoogleRedirect::SignIn(SignInResult::MfaRequired { mfa_token, factors })) = r else { panic!("{r:?}") };
     assert_eq!((mfa_token.as_str(), factors), ("mfa_1", vec!["totp".to_string(), "sms".to_string()]));
-    assert_eq!(mock.calls("POST /v1/client/sign_in/magic_link/verify").await[0].body, json!({ "token": "fml_eu_1" }));
+    let verified = mock.calls("POST /v1/client/sign_in/magic_link/verify").await[0].body.clone();
+    let verifier = verified["code_verifier"].as_str().unwrap().to_string();
+    assert_eq!(verified, json!({ "token": "fml_eu_1", "code_verifier": verifier }));
+    assert_eq!(B64.encode(<sha2::Sha256 as sha2::Digest>::digest(verifier.as_bytes())), challenge);
 
     // A provider error names no provider in particular.
     let err = client.handle_redirect("https://app/cb?fox_error=email_not_verified&state=st", Some("st")).await.unwrap_err();
