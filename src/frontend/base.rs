@@ -298,6 +298,8 @@ impl<S: SessionStorage> FoxLoginFrontendBuilder<S> {
             requirements: Mutex::new(None),
             loaded: Mutex::new(false),
             refresh_gate: Mutex::new(()),
+            #[cfg(feature = "magic-link")]
+            magic_link_gate: Mutex::new(()),
             listeners: Mutex::new(HashMap::new()),
             next_listener_id: AtomicU64::new(0),
         })
@@ -373,6 +375,10 @@ pub struct FoxLoginFrontend<S: SessionStorage = MemoryStorage> {
     /// caller already completed the refresh while it waited and, if so, reuses that result
     /// instead of making a second call.
     pub(crate) refresh_gate: Mutex<()>,
+    /// Held while the magic-link verifier in `storage` is read and written, so links asked for at
+    /// the same time share one verifier.
+    #[cfg(feature = "magic-link")]
+    pub(crate) magic_link_gate: Mutex<()>,
     pub(crate) listeners: Mutex<HashMap<u64, Listener>>,
     pub(crate) next_listener_id: AtomicU64,
 }

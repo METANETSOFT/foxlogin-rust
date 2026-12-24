@@ -154,9 +154,11 @@ impl<S: SessionStorage> Client<S> {
     }
 
     /// Call on the page a social sign-in or a magic link returns to, with its full URL: a magic
-    /// link (`fox_magic`) signs in like [`magic_link::handle_magic_link_redirect`] (no state
-    /// check: the link may be opened in another browser), everything else is handled like
-    /// [`social::handle_redirect`]. `Ok(None)` when the URL is neither.
+    /// link (`fox_magic`) signs in like [`magic_link::handle_magic_link_redirect`], with the
+    /// verifier [`Client::send_magic_link`] stored (`expected_state` is not used), everything else
+    /// is handled like [`social::handle_redirect`]. `Ok(None)` when the URL is neither. An
+    /// application that keeps the verifier itself calls
+    /// [`Client::handle_magic_link_redirect_with_verifier`].
     pub async fn handle_redirect(&self, url: &str, expected_state: Option<&str>) -> Result<Option<GoogleRedirect>, Error> {
         let u = reqwest::Url::parse(url).map_err(|e| Error::local("invalid_url", format!("not a URL: {e}")))?;
         let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
@@ -178,14 +180,39 @@ impl<S: SessionStorage> Client<S> {
         magic_link::send_magic_link(&self.0, email, redirect_uri).await
     }
 
+    /// See [`magic_link::send_magic_link_with_challenge`].
+    pub async fn send_magic_link_with_challenge(&self, email: &str, redirect_uri: &str, code_challenge: &str) -> Result<CodeSentResult, Error> {
+        magic_link::send_magic_link_with_challenge(&self.0, email, redirect_uri, code_challenge).await
+    }
+
     /// See [`magic_link::sign_in_with_magic_link`].
     pub async fn sign_in_with_magic_link(&self, token: &str, region: Option<&str>) -> Result<SignInResult, Error> {
         magic_link::sign_in_with_magic_link(&self.0, token, region).await
     }
 
+    /// See [`magic_link::sign_in_with_magic_link_with_verifier`].
+    pub async fn sign_in_with_magic_link_with_verifier(&self, token: &str, region: Option<&str>, code_verifier: &str) -> Result<SignInResult, Error> {
+        magic_link::sign_in_with_magic_link_with_verifier(&self.0, token, region, code_verifier).await
+    }
+
+    /// See [`magic_link::sign_in_with_magic_link_code`].
+    pub async fn sign_in_with_magic_link_code(&self, email: &str, code: &str) -> Result<SignInResult, Error> {
+        magic_link::sign_in_with_magic_link_code(&self.0, email, code).await
+    }
+
+    /// See [`magic_link::sign_in_with_magic_link_code_with_verifier`].
+    pub async fn sign_in_with_magic_link_code_with_verifier(&self, email: &str, code: &str, code_verifier: &str) -> Result<SignInResult, Error> {
+        magic_link::sign_in_with_magic_link_code_with_verifier(&self.0, email, code, code_verifier).await
+    }
+
     /// See [`magic_link::handle_magic_link_redirect`].
     pub async fn handle_magic_link_redirect(&self, url: &str) -> Result<Option<SignInResult>, Error> {
         magic_link::handle_magic_link_redirect(&self.0, url).await
+    }
+
+    /// See [`magic_link::handle_magic_link_redirect_with_verifier`].
+    pub async fn handle_magic_link_redirect_with_verifier(&self, url: &str, code_verifier: &str) -> Result<Option<SignInResult>, Error> {
+        magic_link::handle_magic_link_redirect_with_verifier(&self.0, url, code_verifier).await
     }
 
     // ---- passkeys ----

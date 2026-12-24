@@ -625,9 +625,11 @@ pub struct InvitationInfo {
     pub user_fields: Option<UserFields>,
 }
 
-/// A PKCE pair for the hosted pages, from [`create_pkce`](crate::create_pkce): keep
-/// `code_verifier` (for example in the visitor's server-side session) until the return, and
-/// put `code_challenge` in [`Client::hosted_sign_in_url`](crate::Client::hosted_sign_in_url).
+/// A PKCE pair for the hosted pages, and for magic links whose verifier the application keeps
+/// itself, from [`create_pkce`](crate::create_pkce): keep `code_verifier` (for example in the
+/// visitor's server-side session) until the return, and put `code_challenge` in
+/// [`Client::hosted_sign_in_url`](crate::Client::hosted_sign_in_url) or
+/// [`Client::send_magic_link_with_challenge`](crate::Client::send_magic_link_with_challenge).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pkce {
     pub code_verifier: String,

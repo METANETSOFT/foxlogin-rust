@@ -29,13 +29,19 @@ pub struct CompleteSignUpInput {
     pub country: Option<String>,
 }
 
-/// A random PKCE code verifier (43 characters) and its S256 challenge, for the hosted pages.
+/// A random PKCE code verifier (43 characters) and its S256 challenge, for the hosted pages and
+/// for magic links whose verifier the application keeps itself.
 pub fn create_pkce() -> Result<Pkce, Error> {
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).map_err(|e| Error::local("random_unavailable", format!("could not read random bytes: {e}")))?;
     let code_verifier = URL_SAFE_NO_PAD.encode(raw);
-    let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+    let code_challenge = s256(&code_verifier);
     Ok(Pkce { code_verifier, code_challenge })
+}
+
+/// The PKCE S256 challenge of a verifier: base64url (no padding) of its SHA-256.
+pub(crate) fn s256(code_verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()))
 }
 
 /// The region a token names (`prt_tr_…`, `prt_tr1_…`, `fit_eu_…`), lower case.
@@ -267,5 +273,10 @@ mod tests {
         assert!(p.code_verifier.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
         assert_eq!(p.code_challenge, URL_SAFE_NO_PAD.encode(Sha256::digest(p.code_verifier.as_bytes())));
         assert_ne!(create_pkce().unwrap().code_verifier, p.code_verifier);
+    }
+
+    #[test]
+    fn s256_matches_rfc_7636_appendix_b() {
+        assert_eq!(s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"), "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
     }
 }

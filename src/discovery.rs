@@ -538,6 +538,7 @@ pub(crate) const BUILT_IN_OPERATIONS: &[(&str, &str, &str, &str)] = &[
     ("client.sign_in.email_code", "POST", "/v1/client/sign_in/email_code", "region"),
     ("client.sign_in.email_code.verify", "POST", "/v1/client/sign_in/email_code/verify", "region"),
     ("client.sign_in.magic_link", "POST", "/v1/client/sign_in/magic_link", "region"),
+    ("client.sign_in.magic_link.code", "POST", "/v1/client/sign_in/magic_link/code", "region"),
     ("client.sign_in.magic_link.verify", "POST", "/v1/client/sign_in/magic_link/verify", "region"),
     ("client.sign_in.mfa", "POST", "/v1/client/sign_in/mfa", "region"),
     ("client.sign_in.mfa.passkey", "POST", "/v1/client/sign_in/mfa/passkey", "region"),
