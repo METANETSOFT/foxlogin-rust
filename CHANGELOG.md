@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+**Security: social sign-in checks `state` and uses PKCE** (fox-operations#4043, #3966).
+
+- `google_sign_in_url` / `oauth_sign_in_url` always send `state` and an S256 `code_challenge`.
+  The SDK makes them (or takes your `state`) and keeps them 15 minutes in the client's memory;
+  `handle_redirect` checks `state` and sends the verifier.
+- **Behaviour change:** a provider return that cannot be checked fails with `invalid_state`. If
+  the callback runs in another process or client than the one that built the URL, use the
+  `_with_challenge` / `_with_verifier` functions.
+- Web backends: new `google_sign_in_url_with_challenge`, `oauth_sign_in_url_with_challenge`,
+  `handle_redirect_with_verifier` and `exchange_google_code_with_verifier`. Make the pair with
+  `create_pkce()`.
+
 ## [Unreleased]
 
 ## [1.12.1] — 24 December 2026

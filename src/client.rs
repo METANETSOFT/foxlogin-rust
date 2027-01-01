@@ -148,6 +148,31 @@ impl<S: SessionStorage> Client<S> {
         social::oauth_sign_in_url(&self.0, input)
     }
 
+    /// See [`social::google_sign_in_url_with_challenge`].
+    pub fn google_sign_in_url_with_challenge(&self, redirect_uri: &str, state: &str, code_challenge: &str, country: Option<&str>) -> String {
+        social::google_sign_in_url_with_challenge(&self.0, redirect_uri, state, code_challenge, country)
+    }
+
+    /// See [`social::oauth_sign_in_url_with_challenge`].
+    pub fn oauth_sign_in_url_with_challenge(&self, input: &OAuthSignInUrlInput, code_challenge: &str) -> Result<String, Error> {
+        social::oauth_sign_in_url_with_challenge(&self.0, input, code_challenge)
+    }
+
+    /// See [`social::exchange_google_code_with_verifier`].
+    pub async fn exchange_google_code_with_verifier(&self, code: &str, region: Option<&str>, code_verifier: &str) -> Result<SignInResult, Error> {
+        social::exchange_google_code_with_verifier(&self.0, code, region, code_verifier).await
+    }
+
+    /// See [`social::handle_redirect_with_verifier`]; a magic link's return is handled as by
+    /// [`magic_link::handle_magic_link_redirect`].
+    pub async fn handle_redirect_with_verifier(&self, url: &str, expected_state: &str, code_verifier: &str) -> Result<Option<GoogleRedirect>, Error> {
+        let u = reqwest::Url::parse(url).map_err(|e| Error::local("invalid_url", format!("not a URL: {e}")))?;
+        if u.query_pairs().any(|(k, v)| k == "fox_magic" && !v.is_empty()) {
+            return Ok(magic_link::handle_magic_link_redirect(&self.0, url).await?.map(GoogleRedirect::SignIn));
+        }
+        social::handle_redirect_with_verifier(&self.0, url, expected_state, code_verifier).await
+    }
+
     /// See [`social::exchange_google_code`].
     pub async fn exchange_google_code(&self, code: &str, region: Option<&str>) -> Result<SignInResult, Error> {
         social::exchange_google_code(&self.0, code, region).await
