@@ -1,0 +1,18 @@
+# Runs on our own Woodpecker server instead of GitHub Actions.
+when:
+  - event: pull_request
+  - event: push
+    branch: [main, staging]
+  - event: manual
+
+steps:
+  - name: test
+    image: rust:1
+    environment:
+      CARGO_TERM_COLOR: never
+    commands:
+      - rustup component add clippy
+      - cargo clippy --all-targets -- -D warnings
+      - cargo clippy --all-targets --all-features -- -D warnings
+      - cargo test
+      - cargo test --all-features
