@@ -558,10 +558,10 @@ async fn google_start_url_code_exchange_country_step_and_app_config() {
 
     let eu = Client::new("pk_live_eu_x").unwrap();
     assert_eq!(
-        eu.google_sign_in_url("https://a.example/cb", Some("s1"), Some("TR")),
-        "https://eu.auth.foxlogin.app/v1/oauth/google/start?publishable_key=pk_live_eu_x&redirect_uri=https%3A%2F%2Fa.example%2Fcb&state=s1&country=TR"
+        eu.google_sign_in_url_with_challenge("https://a.example/cb", "s1", "c1", Some("TR")),
+        "https://eu.auth.foxlogin.app/v1/oauth/google/start?publishable_key=pk_live_eu_x&redirect_uri=https%3A%2F%2Fa.example%2Fcb&state=s1&code_challenge=c1&code_challenge_method=S256&country=TR"
     );
-    assert!(!eu.google_sign_in_url("https://a.example/cb", None, None).contains("state="));
+    assert!(eu.google_sign_in_url("https://a.example/cb", None, None).contains("code_challenge_method=S256"));
 
     let client = Client::builder("pk_live_eu_x").base_url(base_url).build().unwrap();
     let result = client.exchange_google_code("fx1", None).await.unwrap();
@@ -1037,7 +1037,7 @@ async fn google_profile_required_carries_the_fields_and_complete_google_sign_up_
             country: Some("DE".into()),
         })
     );
-    let r = client.handle_redirect("https://a.example/cb?fox_status=country_required&fox_ticket=fxc_3", None).await.unwrap();
+    let r = client.handle_redirect("https://a.example/cb?fox_status=country_required&fox_ticket=fxc_3&state=s1", Some("s1")).await.unwrap();
     assert_eq!(r, Some(foxlogin::GoogleRedirect::CountryRequired { ticket: "fxc_3".into() }));
     let err = client.handle_redirect("https://a.example/cb?fox_error=access_denied&state=s2", Some("s1")).await.unwrap_err();
     assert_eq!((err.code.as_str(), err.status), ("invalid_state", 400));

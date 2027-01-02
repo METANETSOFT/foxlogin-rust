@@ -294,6 +294,8 @@ impl<S: SessionStorage> FoxLoginFrontendBuilder<S> {
             storage: self.storage,
             http,
             storage_key,
+            #[cfg(feature = "social")]
+            social_pending: Default::default(),
             session: Mutex::new(None),
             requirements: Mutex::new(None),
             loaded: Mutex::new(false),
@@ -365,6 +367,9 @@ pub struct FoxLoginFrontend<S: SessionStorage = MemoryStorage> {
     pub(crate) storage: S,
     pub(crate) http: reqwest::Client,
     pub(crate) storage_key: String,
+    /// The social sign-in started by a URL builder (see `social`).
+    #[cfg(feature = "social")]
+    pub(crate) social_pending: std::sync::Mutex<Option<super::social::Pending>>,
     pub(crate) session: Mutex<Option<StoredSession>>,
     /// The restricted token of the last sign-in that answered `requirements` (see
     /// [`FoxLoginFrontend::requirements_token`]).

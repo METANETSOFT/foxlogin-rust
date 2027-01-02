@@ -302,6 +302,12 @@ match client.handle_redirect(&callback_url, Some(&state)).await? {
 // A `fox_error` (e.g. "access_denied") or a different state comes back as an Error.
 ```
 
+`state` and PKCE are mandatory. The URL functions make both, keep them 15 minutes in the client's
+memory and `handle_redirect` checks and sends them, which suits a client that serves one user. A web
+backend keeps them per visitor: `create_pkce()`, `google_sign_in_url_with_challenge(redirect_uri,
+&state, &pkce.code_challenge, None)`, then `handle_redirect_with_verifier(url, &state,
+&pkce.code_verifier)`. A return that cannot be checked fails with `invalid_state`.
+
 `handle_redirect` exchanges `fox_code` at the region named by `fox_region`; you can also call
 `exchange_google_code(code, region)` yourself. Whether Google shows Fox Login's app or your own
 Google app is set in the dashboard; the code is the same in both cases.

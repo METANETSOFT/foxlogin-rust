@@ -430,9 +430,9 @@ async fn providers_magic_links_and_sms_as_a_second_factor() {
     let client = Client::builder("pk_live_eu_x").base_url(&base).region_host("EU", &base).build().unwrap();
 
     let url = client
-        .oauth_sign_in_url(&OAuthSignInUrlInput { provider: "github".into(), redirect_uri: "https://app/cb".into(), state: Some("st".into()), country: None })
+        .oauth_sign_in_url_with_challenge(&OAuthSignInUrlInput { provider: "github".into(), redirect_uri: "https://app/cb".into(), state: Some("st".into()), country: None }, "c1")
         .unwrap();
-    assert_eq!(url, format!("{base}/v1/oauth/github/start?publishable_key=pk_live_eu_x&redirect_uri=https%3A%2F%2Fapp%2Fcb&state=st"));
+    assert_eq!(url, format!("{base}/v1/oauth/github/start?publishable_key=pk_live_eu_x&redirect_uri=https%3A%2F%2Fapp%2Fcb&state=st&code_challenge=c1&code_challenge_method=S256"));
     let err = client.oauth_sign_in_url(&OAuthSignInUrlInput { provider: "facebook".into(), ..Default::default() }).unwrap_err();
     assert_eq!((err.code.as_str(), err.status, err.details_str("field")), ("invalid_provider", 0, Some("provider")));
 
